@@ -1,7 +1,7 @@
 // Every call to the backend goes through here. "/api" is forwarded to surfalert
 // by Vite in development and by Caddy in the container.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import type { Forecast, Preferences, Ranges, SaveResult, Spot, StoredReport, UserDoc } from "./types";
+import type { Account, Forecast, Preferences, Ranges, SaveResult, Spot, StoredReport, UserDoc } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -42,14 +42,20 @@ export const api = {
   channels: () => request<string[]>("/channels"),
   forecast: (spotId: string, ranges: Ranges) =>
     request<Forecast>(`/spots/${encodeURIComponent(spotId)}/forecast?${rangeQuery(ranges)}`),
-  preferences: (userId: string) => request<UserDoc>(`/preferences/${encodeURIComponent(userId)}`),
+  // The signed-in user's own data; the session cookie says who that is.
+  me: () => request<Account>("/me"),
+  signOut: () => request<null>("/auth/logout", { method: "POST" }),
+  preferences: () => request<UserDoc>("/me/preferences"),
   savePreferences: (p: Preferences) =>
-    request<SaveResult>("/preferences", { method: "POST", body: JSON.stringify(p) }),
-  reports: (userId: string, limit: number) =>
-    request<{ reports: StoredReport[] }>(`/reports/${encodeURIComponent(userId)}?limit=${limit}`),
+    request<SaveResult>("/me/preferences", { method: "POST", body: JSON.stringify(p) }),
+  reports: (limit: number) => request<{ reports: StoredReport[] }>(`/me/reports?limit=${limit}`),
 };
 
-// Query hooks shared by the pages.
+/** Where the "Sign in with Google" button goes: a full page load, not a fetch. */
+export const signInURL = "/api/auth/google/login";
+
+// Query hooks shared by the pages. Per-user queries keep the user id in their
+// key, so one person's cached data never shows for the next person to sign in.
 
 export const useSpots = () => useQuery({ queryKey: ["spots"], queryFn: api.spots, staleTime: Infinity });
 
@@ -61,7 +67,7 @@ export const usePreferences = (userId: string) =>
     queryKey: ["preferences", userId],
     queryFn: async () => {
       try {
-        return await api.preferences(userId);
+        return await api.preferences();
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) return null;
         throw e;
@@ -80,5 +86,5 @@ export const useForecast = (spotId: string | undefined, ranges: Ranges | undefin
 export const useReports = (userId: string, limit: number) =>
   useQuery({
     queryKey: ["reports", userId, limit],
-    queryFn: async () => (await api.reports(userId, limit)).reports,
+    queryFn: async () => (await api.reports(limit)).reports,
   });

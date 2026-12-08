@@ -2,6 +2,14 @@
 
 export type Range = { min?: number; max?: number };
 
+/** The signed-in account, from GET /me. */
+export type Account = {
+  user_id: string;
+  email: string;
+  name: string;
+  picture?: string;
+};
+
 export type Spot = {
   id: string;
   name: string;
@@ -28,7 +36,7 @@ export type Preferences = {
 
 export type Verdict = "go" | "move_to_sunday" | "move_to_saturday" | "postpone";
 
-/** A user as GET /preferences/{id} returns it. */
+/** A user as GET /me/preferences returns it. */
 export type UserDoc = Preferences & {
   last_weekend?: string;
   last_verdict?: Verdict;

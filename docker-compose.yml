@@ -28,6 +28,8 @@ services:
       retries: 20
 
   surfservice:
+    # Exits when its RabbitMQ connection drops; Docker brings it back.
+    restart: unless-stopped
     build:
       context: .
       args:
@@ -47,6 +49,8 @@ services:
         condition: service_healthy
 
   surfalert:
+    # Exits when its RabbitMQ connection drops; Docker brings it back.
+    restart: unless-stopped
     build:
       context: .
       args:
@@ -65,8 +69,16 @@ services:
       REPORT_RETENTION: 720h
       # POST /jobs/{kind} runs the cron jobs on demand. Keep it off anywhere public.
       ENABLE_JOB_API: ${ENABLE_JOB_API:-true}
-      # Turns on the MCP server at /mcp. There is no login yet, so every tool acts
-      # as this one user: local use only. Set MCP_USER= (empty) to turn it off.
+      # Sign-in with Google. Put the OAuth client's id and secret in .env.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # Where people open the page. Google sends them back to
+      # PUBLIC_URL/api/auth/google/callback, which must be registered on the client.
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      # Comma-separated emails allowed to sign in; empty lets any Google account in.
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
+      # Turns on the MCP server at /mcp. MCP has no sign-in of its own, so every
+      # tool acts as this user id: local use only. Set MCP_USER= (empty) to turn it off.
       MCP_USER: ${MCP_USER-jc}
     depends_on:
       rabbitmq:

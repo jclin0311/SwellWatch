@@ -41,7 +41,8 @@ type app struct {
 	notifier       *notify.Dispatcher
 	surfserviceURL string
 	http           *http.Client
-	mcpUser        string // the user every MCP tool acts as; "" turns /mcp off
+	mcpUser        string // the user id every MCP tool acts as; "" turns /mcp off
+	signIn         *signIn
 }
 
 // userDoc is a user as stored in MongoDB: preferences plus alert state.
@@ -69,6 +70,7 @@ func main() {
 	mongoURI := env("MONGO_URI", "mongodb://mongo:27017")
 	surfserviceURL := env("SURFSERVICE_URL", "http://surfservice:8082")
 	port := env("PORT", "8081")
+	publicURL := env("PUBLIC_URL", "http://localhost:8080")
 	enableJobAPI := env("ENABLE_JOB_API", "false") == "true"
 	retention, err := time.ParseDuration(env("REPORT_RETENTION", "720h"))
 	if err != nil {
@@ -89,7 +91,12 @@ func main() {
 	users := db.Collection("users")
 	reports := db.Collection("reports")
 	deliveries := db.Collection("deliveries")
+	accounts := db.Collection("accounts")
+	sessions := db.Collection("sessions")
 	if err := createIndexes(ctx, users, reports, deliveries, retention); err != nil {
+		log.Fatal(err)
+	}
+	if err := createAuthIndexes(ctx, accounts, sessions); err != nil {
 		log.Fatal(err)
 	}
 	log.Println("connected to MongoDB")
@@ -140,6 +147,8 @@ func main() {
 		surfserviceURL: surfserviceURL,
 		http:           &http.Client{Timeout: 35 * time.Second},
 		mcpUser:        os.Getenv("MCP_USER"),
+		signIn: newSignIn(os.Getenv("GOOGLE_CLIENT_ID"), os.Getenv("GOOGLE_CLIENT_SECRET"),
+			publicURL, os.Getenv("ALLOWED_EMAILS"), accounts, sessions),
 	}
 
 	// Consume finished reports.
@@ -151,6 +160,9 @@ func main() {
 		for d := range reportMsgs {
 			a.handleReport(d)
 		}
+		// No reconnect logic: exit and let Docker restart us rather than run on
+		// without delivering any reports.
+		log.Fatalf("RabbitMQ %s channel closed; exiting so the service restarts", shared.ReportQueue)
 	}()
 
 	// Spots whose forecast changed: re-check their users.
@@ -162,6 +174,7 @@ func main() {
 		for d := range spotMsgs {
 			a.handleSpotUpdate(d)
 		}
+		log.Fatalf("RabbitMQ %s channel closed; exiting so the service restarts", shared.SpotUpdateQueue)
 	}()
 
 	// Daily reports at each user's own time.
@@ -174,16 +187,22 @@ func main() {
 	mux.HandleFunc("GET /spots", a.handleSpots)
 	mux.HandleFunc("GET /channels", a.handleChannels)
 	mux.HandleFunc("GET /spots/{spot_id}/forecast", a.handleForecast)
-	mux.HandleFunc("POST /preferences", a.handlePreferences)
-	mux.HandleFunc("GET /preferences/{user_id}", a.handleGetPreferences)
-	mux.HandleFunc("DELETE /preferences/{user_id}", a.handleDeletePreferences)
-	mux.HandleFunc("GET /reports/{user_id}", a.handleListReports)
+	// Sign-in with Google (auth.go).
+	mux.HandleFunc("GET /auth/google/login", a.signIn.handleLogin)
+	mux.HandleFunc("GET /auth/google/callback", a.signIn.handleCallback)
+	mux.HandleFunc("POST /auth/logout", a.signIn.handleLogout)
+	// The signed-in user's own data. There is no way to name another user.
+	mux.HandleFunc("GET /me", a.signIn.signedIn(a.handleMe))
+	mux.HandleFunc("GET /me/preferences", a.signIn.signedIn(a.handleGetPreferences))
+	mux.HandleFunc("POST /me/preferences", a.signIn.signedIn(a.handlePreferences))
+	mux.HandleFunc("DELETE /me/preferences", a.signIn.signedIn(a.handleDeletePreferences))
+	mux.HandleFunc("GET /me/reports", a.signIn.signedIn(a.handleListReports))
 	if enableJobAPI {
 		mux.HandleFunc("POST /jobs/{kind}", a.handleTriggerJob)
 		log.Println("job API enabled: POST /jobs/{kind}")
 	}
 	if a.mcpUser != "" {
-		// No login yet: every MCP tool acts as MCP_USER. Keep it off anywhere public.
+		// MCP has no sign-in of its own: every tool acts as MCP_USER. Keep it off anywhere public.
 		mux.Handle("/mcp", a.mcpHandler())
 		log.Printf("MCP server enabled at /mcp, acting as user %q", a.mcpUser)
 	}
@@ -304,15 +323,21 @@ func (a *app) forecastURL(spotID string, q url.Values) string {
 	return target
 }
 
-// POST /preferences creates or updates a user, then requests a confirmation and
-// the latest report right away.
-func (a *app) handlePreferences(w http.ResponseWriter, r *http.Request) {
+// GET /me returns the signed-in account: user id, email, name and picture.
+func (a *app) handleMe(w http.ResponseWriter, _ *http.Request, acct account) {
+	shared.WriteJSON(w, http.StatusOK, acct)
+}
+
+// POST /me/preferences creates or updates the signed-in user's preferences, then
+// requests a confirmation and the latest report right away.
+func (a *app) handlePreferences(w http.ResponseWriter, r *http.Request, acct account) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var prefs shared.UserPreferences
 	if err := json.NewDecoder(r.Body).Decode(&prefs); err != nil {
 		shared.WriteError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	prefs.UserID = acct.UserID // whatever the body says, it is always your own
 	saved, next, err := a.savePreferences(r.Context(), prefs)
 	var invalid inputError
 	switch {
@@ -338,7 +363,7 @@ func (e inputError) Error() string { return e.msg }
 
 // savePreferences validates and stores a user's preferences, schedules their next
 // daily report and requests a confirmation plus the latest report. The website
-// (POST /preferences) and the MCP tool update_my_settings both save through here.
+// (POST /me/preferences) and the MCP tool update_my_settings both save through here.
 func (a *app) savePreferences(ctx context.Context, prefs shared.UserPreferences) (shared.UserPreferences, time.Time, error) {
 	prefs.ApplyDefaults()
 	if err := prefs.Validate(); err != nil {
@@ -399,12 +424,13 @@ func (a *app) recentReports(ctx context.Context, userID string, limit int) ([]st
 	return out, nil
 }
 
-// GET /preferences/{user_id} returns a user's saved preferences and alert state.
-func (a *app) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
-	u, err := a.loadUser(r.Context(), r.PathValue("user_id"))
+// GET /me/preferences returns the user's saved preferences and alert state,
+// or 404 before they first save.
+func (a *app) handleGetPreferences(w http.ResponseWriter, r *http.Request, acct account) {
+	u, err := a.loadUser(r.Context(), acct.UserID)
 	switch {
 	case errors.Is(err, mongo.ErrNoDocuments):
-		shared.WriteError(w, http.StatusNotFound, "user not found")
+		shared.WriteError(w, http.StatusNotFound, "no preferences saved yet")
 	case err != nil:
 		shared.WriteError(w, http.StatusInternalServerError, "failed to load preferences")
 	default:
@@ -412,9 +438,10 @@ func (a *app) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// DELETE /preferences/{user_id} unsubscribes a user and deletes their reports.
-func (a *app) handleDeletePreferences(w http.ResponseWriter, r *http.Request) {
-	userID := r.PathValue("user_id")
+// DELETE /me/preferences unsubscribes the user and deletes their reports. The
+// account stays, so they can sign in and set up again.
+func (a *app) handleDeletePreferences(w http.ResponseWriter, r *http.Request, acct account) {
+	userID := acct.UserID
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	res, err := a.users.DeleteOne(ctx, bson.M{"user_id": userID})
@@ -423,7 +450,7 @@ func (a *app) handleDeletePreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.DeletedCount == 0 {
-		shared.WriteError(w, http.StatusNotFound, "user not found")
+		shared.WriteError(w, http.StatusNotFound, "no preferences saved yet")
 		return
 	}
 	if _, err := a.reports.DeleteMany(ctx, bson.M{"user_id": userID}); err != nil {
@@ -433,8 +460,8 @@ func (a *app) handleDeletePreferences(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// GET /reports/{user_id}?limit=N returns the user's newest reports first.
-func (a *app) handleListReports(w http.ResponseWriter, r *http.Request) {
+// GET /me/reports?limit=N returns the user's newest reports first.
+func (a *app) handleListReports(w http.ResponseWriter, r *http.Request, acct account) {
 	limit := defaultReportLimit
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -445,7 +472,7 @@ func (a *app) handleListReports(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 
-	out, err := a.recentReports(r.Context(), r.PathValue("user_id"), limit)
+	out, err := a.recentReports(r.Context(), acct.UserID, limit)
 	if err != nil {
 		shared.WriteError(w, http.StatusInternalServerError, "failed to load reports")
 		return

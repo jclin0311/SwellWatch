@@ -1,24 +1,45 @@
-// Who is using the page. There is no login yet: the user id is remembered in
-// this browser only. Replace this with real sign-in before going public.
-import { createContext, useContext, useState, type ReactNode } from "react";
+// Who is signed in. The server keeps the session in an HttpOnly cookie that
+// scripts cannot read, so the page asks GET /me: an account when signed in,
+// 401 when not.
+import { createContext, useContext, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, ApiError } from "./api";
+import type { Account } from "./types";
 
-const KEY = "swellwatch.user";
+export const meKey = ["me"] as const;
 
-type UserState = { userId: string | null; signIn: (id: string) => void; signOut: () => void };
+type UserState = {
+  me: Account | null | undefined; // undefined while loading
+  loading: boolean;
+  error: Error | null;
+  signOut: () => Promise<void>;
+};
 
 const UserContext = createContext<UserState | null>(null);
 
 export function UserProvider({ children }: { children: ReactNode }) {
-  const [userId, setUserId] = useState<string | null>(() => localStorage.getItem(KEY));
-  const value: UserState = {
-    userId,
-    signIn: (id) => {
-      localStorage.setItem(KEY, id);
-      setUserId(id);
+  const queryClient = useQueryClient();
+  const me = useQuery({
+    queryKey: meKey,
+    queryFn: async () => {
+      try {
+        return await api.me();
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) return null;
+        throw e;
+      }
     },
-    signOut: () => {
-      localStorage.removeItem(KEY);
-      setUserId(null);
+    staleTime: Infinity,
+  });
+
+  const value: UserState = {
+    me: me.data,
+    loading: me.isLoading,
+    error: me.error,
+    signOut: async () => {
+      await api.signOut().catch(() => {}); // the cookie is cleared either way
+      queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== meKey[0] });
+      queryClient.setQueryData(meKey, null);
     },
   };
   return <UserContext value={value}>{children}</UserContext>;
@@ -31,8 +52,12 @@ export function useUser() {
 }
 
 /** For pages that only render once someone is signed in. */
+export function useMe(): Account {
+  const { me } = useUser();
+  if (!me) throw new Error("not signed in");
+  return me;
+}
+
 export function useUserId(): string {
-  const { userId } = useUser();
-  if (!userId) throw new Error("no user");
-  return userId;
+  return useMe().user_id;
 }

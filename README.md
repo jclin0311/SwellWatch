@@ -21,6 +21,7 @@ Claude (MCP)
 - **Change alerts, triggered by new data**: every 3 hours `surfservice` re-fetches each spot and compares it with the cache. Only when a spot's data changed is the cache replaced and that spot's users re-checked; a user is notified only when their weekend verdict differs from what they were last told, so a steady forecast never spams anyone.
 - **Redis caching per spot**: forecasts are cached by spot, not by user, so every surfer at a spot shares one fetch. Concurrent misses for the same spot are collapsed into a single API call with `singleflight`.
 - **Reliable messaging with RabbitMQ**: durable queues, persistent messages, manual acks, one retry, then a dead-letter queue.
+- **Sign-in with Google**: OpenID Connect with PKCE, handled by the Go backend; sessions live in an HttpOnly cookie and are stored hashed in MongoDB, and every API call acts only on the signed-in user.
 - **Web app**: a React page to pick a spot, set ranges with a live preview of the weekend, choose the daily time and time zone, and read past reports.
 - **Report history and hourly forecast API**: every report is stored for 30 days, and the hour-by-hour forecast, checked against any ranges, is available for charting and for previewing settings before saving them.
 
@@ -66,7 +67,7 @@ Requires Docker.
 docker compose up -d --build
 ```
 
-Open the web app at [localhost:8080](http://localhost:8080), pick a user name, then set up your spot in Settings.
+Open the web app at [localhost:8080](http://localhost:8080), sign in with Google (set it up first: see [Sign-in with Google](#sign-in-with-google)), then set up your spot in Settings.
 
 If ports 8080 or 8081 are taken on your machine:
 
@@ -86,13 +87,7 @@ List the spots:
 curl localhost:8081/spots
 ```
 
-Register (or update) a user. A first report is sent right away:
-
-```bash
-curl -X POST localhost:8081/preferences \
-  -H 'Content-Type: application/json' \
-  -d '{"user_id":"jc","spot_id":"manasquan","swell_ft":{"min":2,"max":4},"wind_kt":{"max":8},"tide_ft":{"min":1,"max":4.5},"notify_at":"06:30","timezone":"America/New_York"}'
-```
+Saving your settings (on the website, or through Claude) sends a first report right away.
 
 Run the scheduled jobs on demand instead of waiting for cron (enabled by `ENABLE_JOB_API`, on by default in `docker-compose.yml`):
 
@@ -153,15 +148,7 @@ Typographic characters in the report (dashes, bullets) are sent as plain ASCII, 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
 2. Send your bot any message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy `result[0].message.chat.id`.
 3. Put `TELEGRAM_BOT_TOKEN=<TOKEN>` in a `.env` file next to `docker-compose.yml` and restart: `docker compose up -d surfalert`.
-4. Save your chat id in your preferences:
-
-```bash
-curl -X POST localhost:8081/preferences \
-  -H 'Content-Type: application/json' \
-  -d '{"user_id":"jc","spot_id":"manasquan","swell_ft":{"min":2,"max":4},"wind_kt":{"max":8},"tide_ft":{"min":1,"max":4.5},"contacts":{"telegram":"<CHAT_ID>"}}'
-```
-
-The first report arrives within a few seconds.
+4. Enter the chat id under Telegram in Settings and save. The first report arrives within a few seconds.
 
 ## API
 
@@ -170,25 +157,59 @@ The first report arrives within a few seconds.
 | `GET /spots` | List the spots |
 | `GET /channels` | Notification channels enabled on this server |
 | `GET /spots/{spot_id}/forecast?swell_min_ft=&swell_max_ft=&wind_min_kt=&wind_max_kt=&tide_min_ft=&tide_max_ft=` | Hour-by-hour forecast from the current hour on, each hour checked against the ranges (`good`, `daylight`, and `misses` such as `wind 11 kt (over 8)`), plus the next 8 tides and the weekend plan. A metric with neither bound given uses its default range. Use it to preview settings before saving them |
-| `POST /preferences` | Create or update a user; queues a first report and returns `next_daily_at` |
-| `GET /preferences/{user_id}` | A user's preferences, plus `last_weekend` and `last_verdict` (what they were last told) and `next_daily_at` (when the next daily report is due) |
-| `DELETE /preferences/{user_id}` | Unsubscribe a user and delete their reports (204) |
-| `GET /reports/{user_id}?limit=10` | The user's reports, newest first (`limit` 1–50) |
+| `GET /auth/google/login` | Start signing in: redirects to Google |
+| `GET /auth/google/callback` | Where Google sends the browser back; starts a session and redirects to the page |
+| `POST /auth/logout` | End the session (204) |
+| `GET /me` | The signed-in account: `user_id`, `email`, `name`, `picture`. 401 when signed out |
+| `POST /me/preferences` | Create or update your preferences; queues a first report and returns `next_daily_at` |
+| `GET /me/preferences` | Your preferences, plus `last_weekend` and `last_verdict` (what you were last told) and `next_daily_at` (when the next daily report is due). 404 before you first save |
+| `DELETE /me/preferences` | Unsubscribe and delete your reports (204). The account stays |
+| `GET /me/reports?limit=10` | Your reports, newest first (`limit` 1–50) |
 | `POST /jobs/{daily\|check}` | Run a job for every user now (`daily` sends to everyone regardless of their time); only when `ENABLE_JOB_API=true` |
 | `GET /healthz` | Liveness |
 | `/mcp` | MCP server for Claude (see below); only when `MCP_USER` is set |
 
 ```bash
-curl localhost:8081/preferences/jc
-curl 'localhost:8081/reports/jc?limit=1'
 curl 'localhost:8081/spots/manasquan/forecast?swell_min_ft=2&swell_max_ft=4&wind_max_kt=8&tide_min_ft=1&tide_max_ft=4.5'
 ```
 
-There is no authentication yet: anyone who knows a `user_id` can read or change that user. Add it before exposing the API publicly.
+The `/me` routes need the session cookie, so they are called from the signed-in page. There is no route that takes a user id: nobody can read or change another user. The spot list and forecasts are public. `/jobs` and `/mcp` have no sign-in of their own, so keep them off anywhere public.
+
+## Sign-in with Google
+
+surfalert signs people in with Google using OpenID Connect's authorization code flow with PKCE:
+
+1. **Sign in with Google** opens `/api/auth/google/login`. surfalert makes a random `state`, `nonce` and PKCE verifier, keeps them in a 10-minute HttpOnly cookie, and redirects to Google.
+2. Google sends the browser back to `/api/auth/google/callback?code=...&state=...`. The `state` must match the cookie, so nobody can finish a sign-in they did not start. surfalert trades the code and the PKCE verifier for tokens, and verifies the ID token: Google's signature, the client id, the issuer, the expiry, and the `nonce`. The email must be verified, and on the `ALLOWED_EMAILS` list if one is set.
+3. The account is found or created by Google's stable subject id (not the email, which can change). A new account gets a random `user_id`, which preferences and reports use.
+4. A session starts: the browser gets a random token in an HttpOnly, `SameSite=Lax` cookie (also `Secure` when `PUBLIC_URL` is https), valid for 30 days. MongoDB stores only its SHA-256 hash, so a copy of the database does not hand out live sessions, and a TTL index deletes expired ones. Signing out deletes the session on the server too.
+
+Every `/me` route looks up the session and acts on that account only. The page cannot read the cookie; it asks `GET /me` who is signed in, and shows the sign-in page on any 401.
+
+To set it up:
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project.
+2. Open **Google Auth Platform** and fill in **Branding** (app name and support email). Under **Audience**, choose **External** and leave it in **Testing**, then add your Google account under **Test users**: in Testing only test users can sign in. The app asks only for `openid`, `email` and `profile`, which need no Google review.
+3. Under **Clients**, create a client of type **Web application**. Add the authorized redirect URI `http://localhost:8080/api/auth/google/callback` (for another address, `PUBLIC_URL` + `/api/auth/google/callback`).
+4. Put the client id and secret in `.env`, then restart with `docker compose up -d surfalert`:
+
+```bash
+GOOGLE_CLIENT_ID=....apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=...
+```
+
+The log says `Google sign-in is on` with the redirect URI it uses, which must match the one registered with Google exactly.
+
+To keep data saved before sign-in existed (preferences and reports under a user id such as `jc`), sign in once, then point the new account at the old id:
+
+```bash
+docker compose exec mongo mongosh swellwatch --eval \
+  'db.accounts.updateOne({email: "you@gmail.com"}, {$set: {user_id: "jc"}})'
+```
 
 ## Claude (MCP)
 
-surfalert serves an MCP server over Streamable HTTP at `http://localhost:8081/mcp`, so Claude can check the forecast and change your settings in conversation. There is no login yet: every tool acts as the user in `MCP_USER` (`jc` in `docker-compose.yml`), so keep it on your own machine.
+surfalert serves an MCP server over Streamable HTTP at `http://localhost:8081/mcp`, so Claude can check the forecast and change your settings in conversation. MCP has no sign-in of its own yet: every tool acts as the user id in `MCP_USER` (`jc` in `docker-compose.yml`; `GET /me` shows yours), so keep it on your own machine.
 
 | Tool | What it does |
 | --- | --- |
@@ -218,7 +239,7 @@ Or from Claude Desktop, through the `mcp-remote` bridge (needs Node.js), in `~/L
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `user_id` | required | Your id |
+| `user_id` | set by the server | Your account's id; any value sent is replaced with it |
 | `spot_id` | required | One of `GET /spots` |
 | `swell_ft` | `{"min": 2, "max": 4}` | Swell (Open-Meteo `wave_height`) in feet |
 | `wind_kt` | `{"max": 8}` | Wind speed in knots |
@@ -229,7 +250,7 @@ Or from Claude Desktop, through the `mcp-remote` bridge (needs Node.js), in `~/L
 
 Each range takes an optional `min` and `max`, both inclusive; a missing bound means no limit on that side, and a range left out entirely (or sent as `{}`) gets the default. `min` must not exceed `max`, and swell and wind bounds must not be negative.
 
-`POST /preferences` replaces everything for the user, so send the whole object, ranges and contacts included, each time. A frontend can load the current values with `GET /preferences/{user_id}`, preview new ones with `GET /spots/{spot_id}/forecast`, and save with `POST /preferences`.
+`POST /me/preferences` replaces everything for the user, so send the whole object, ranges and contacts included, each time. A frontend can load the current values with `GET /me/preferences`, preview new ones with `GET /spots/{spot_id}/forecast`, and save with `POST /me/preferences`.
 
 ## Configuration
 
@@ -240,7 +261,10 @@ Each range takes an optional `min` and `max`, both inclusive; a missing bound me
 | `REPORT_RETENTION` | `720h` | surfalert; stored reports and delivery records older than this are deleted by MongoDB TTL indexes. To change it later, drop the `generated_at_ttl` and `sent_at_ttl` indexes first |
 | `ENABLE_JOB_API` | `false` in the binary, `true` in `docker-compose.yml` | surfalert |
 | `SURFSERVICE_URL` | `http://surfservice:8082` | surfalert |
-| `MCP_USER` | empty (MCP off) in the binary, `jc` in `docker-compose.yml` | surfalert; the user every MCP tool acts as. Local use only until there is a login |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | empty (sign-in off) | surfalert; the Google OAuth client (see [Sign-in with Google](#sign-in-with-google)). Keep them in `.env` |
+| `PUBLIC_URL` | `http://localhost:8080` | surfalert; where people open the page. Google redirects to `PUBLIC_URL/api/auth/google/callback`, and an `https` address makes cookies `Secure` |
+| `ALLOWED_EMAILS` | empty (any Google account) | surfalert; comma-separated emails allowed to sign in |
+| `MCP_USER` | empty (MCP off) in the binary, `jc` in `docker-compose.yml` | surfalert; the user id every MCP tool acts as. MCP has no sign-in of its own, so local use only |
 | `REFRESH_INTERVAL` | `3h` | surfservice; how often each spot is re-fetched and compared with the cache. Runs at multiples of the interval in UTC (00:00, 03:00, ...) and once at startup |
 | `CACHE_TTL` | `6h` | surfservice; must be longer than `REFRESH_INTERVAL`. The refresher keeps the cache warm, so this only matters if it stops (keys `surf:conditions:v2:<spot_id>` and `surf:hash:v2:<spot_id>`) |
 | `PORT` | `8081` / `8082` | surfalert / surfservice |

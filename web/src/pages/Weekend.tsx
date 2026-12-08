@@ -5,7 +5,7 @@ import { Card, ErrorNote, Loading, Page, PageHeader, StatusChip, VerdictChip, ve
 import { DayCard, DaySummary } from "../components/DayCard";
 import { clock, clockFromHHMM, dateIn, dateTime, dayLabel, describeRange, num, reportKindLabel, weekendLabel, zoneName } from "../format";
 import type { DayPlan, Forecast, UserDoc } from "../types";
-import { useUserId } from "../user";
+import { useMe } from "../user";
 
 function greeting() {
   const h = new Date().getHours();
@@ -13,7 +13,8 @@ function greeting() {
 }
 
 export function Weekend() {
-  const userId = useUserId();
+  const me = useMe();
+  const userId = me.user_id;
   const prefs = usePreferences(userId);
   const p = prefs.data;
   const forecast = useForecast(p?.spot_id, p ? { swell_ft: p.swell_ft, wind_kt: p.wind_kt, tide_ft: p.tide_ft } : undefined);
@@ -22,7 +23,7 @@ export function Weekend() {
   return (
     <>
       <PageHeader
-        title={`${greeting()}, ${userId}`}
+        title={`${greeting()}, ${me.name}`}
         subtitle={f ? `Here is your weekend at ${f.spot.name}.` : "Here is your weekend."}
         aside={f && <SpotClock tz={f.spot.tz} />}
       />

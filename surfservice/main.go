@@ -86,7 +86,10 @@ func main() {
 		for d := range deliveries {
 			go handle(d, fetcher, publisher)
 		}
-		log.Println("delivery channel closed")
+		// The connection dropped (broker restart, laptop sleep). There is no reconnect
+		// logic, so exit and let Docker restart the service; otherwise it would keep
+		// serving HTTP while silently ignoring every request.
+		log.Fatal("RabbitMQ delivery channel closed; exiting so the service restarts")
 	}()
 
 	// Internal HTTP API. Not published by docker compose; only surfalert calls it.

@@ -18,7 +18,7 @@ const tips = [
 ];
 
 export function Layout({ children }: { children: ReactNode }) {
-  const { userId, signOut } = useUser();
+  const { me, signOut } = useUser();
   const tip = tips[Math.floor(Date.now() / 86_400_000) % tips.length]; // one tip per day
 
   return (
@@ -59,10 +59,10 @@ export function Layout({ children }: { children: ReactNode }) {
             <p className="leading-relaxed text-cream/80">{tip}</p>
           </div>
           <div className="mt-4 flex items-center justify-between px-1 text-sm text-cream/80">
-            <span>
-              Signed in as <span className="font-semibold text-cream">{userId}</span>
+            <span className="min-w-0 truncate" title={me?.email}>
+              Signed in as <span className="font-semibold text-cream">{me?.name}</span>
             </span>
-            <button onClick={signOut} className="rounded-lg p-1.5 hover:bg-white/10" title="Switch user">
+            <button onClick={signOut} className="rounded-lg p-1.5 hover:bg-white/10" title="Sign out" aria-label="Sign out">
               <LogOut className="size-4" />
             </button>
           </div>
