@@ -1,0 +1,308 @@
+# SwellWatch
+
+A weekend surf planner in Go. Surfer picks a spot and the swell, wind and tide ranges they like; SwellWatch tells them every day, at the time they choose, whether the coming weekend is worth it, and alerts them when the forecast changes its mind.
+
+![Saving settings on the website, then the confirmation and weekend report arriving in Telegram](images/web-demo.gif)
+
+Claude (MCP)
+
+![Using SwellWatch from Claude Desktop through the MCP tools, with Telegram alongside](images/chat-demo.gif)
+
+## Features
+
+- **Weekend plan**: every day at a time each user picks, in their own time zone (6 AM in the spot's zone by default), each user gets one of four verdicts for the coming weekend (this weekend from Monday to Saturday, next weekend on Sunday):
+  | Saturday | Sunday | Message |
+  | --- | --- | --- |
+  | good | good | Go ahead with your weekend plans! |
+  | not good | good | Consider moving your weekend plans to Sunday. |
+  | good | not good | Consider moving your weekend plans to Saturday. |
+  | not good | not good | Postpone your weekend plans |
+- **Simple, explainable rule**: an hour is good only when swell, wind and tide are all inside the user's ranges; one value outside makes it not good. A day is good when at least one of its remaining daylight hours (sunrise to sunset) is good. The report lists every good window (each run of consecutive good hours, one per line when there are several), or for a bad day, the hour that came closest and which values missed.
+- **Change alerts, triggered by new data**: every 3 hours `surfservice` re-fetches each spot and compares it with the cache. Only when a spot's data changed is the cache replaced and that spot's users re-checked; a user is notified only when their weekend verdict differs from what they were last told, so a steady forecast never spams anyone.
+- **Redis caching per spot**: forecasts are cached by spot, not by user, so every surfer at a spot shares one fetch. Concurrent misses for the same spot are collapsed into a single API call with `singleflight`.
+- **Reliable messaging with RabbitMQ**: durable queues, persistent messages, manual acks, one retry, then a dead-letter queue.
+- **Web app**: a React page to pick a spot, set ranges with a live preview of the weekend, choose the daily time and time zone, and read past reports.
+- **Report history and hourly forecast API**: every report is stored for 30 days, and the hour-by-hour forecast, checked against any ranges, is available for charting and for previewing settings before saving them.
+
+## Architecture
+
+```
+  web (:8080) --/api--> HTTP API (:8081)          Open-Meteo Marine + Forecast
+                   |                              NOAA CO-OPS tides
+                   v                                       ^
+ daily loop --> surfalert ---- surf_request_queue --> surfservice <--> Redis
+ (per user)    (MongoDB)                              (refresh every 3h)
+                ^  ^  ^                                    |
+                |  |  +----- surf_spot_update_queue <------+  (a spot's data changed)
+                |  +-------- surf_report_queue <-----------+
+                |                                          |
+                +---- GET /forecast (internal HTTP :8082) -+
+                |
+                v
+     SMS (Twilio), Telegram (or log)
+```
+
+| Service | Responsibility |
+| --- | --- |
+| `web` | Caddy serving the React page (`web/`), forwarding `/api/*` to `surfalert` so the page and the API share one origin |
+| `surfalert` | Public HTTP API, user preferences and report history in MongoDB, the per-user daily schedule, re-checking a spot's users when its data changes, alert decisions, notification delivery |
+| `surfservice` | Fetches and merges forecast data, refreshes every spot every 3 hours and announces the spots whose data changed, caches it in Redis per spot, checks the weekend against each user's ranges, writes the report; serves the hourly forecast to `surfalert` over an internal HTTP port that is not published |
+
+Reports go through RabbitMQ because they are background work that must not be lost. The hourly forecast is a synchronous lookup, so `surfalert` calls `surfservice` over HTTP and proxies the answer; clients only ever talk to `surfalert`.
+
+Data sources (free, no API key):
+
+- [Open-Meteo Marine API](https://open-meteo.com/en/docs/marine-weather-api): `wave_height` (the swell checked against your range, converted to feet), plus `swell_wave_period` and `swell_wave_direction` for display
+- [Open-Meteo Forecast API](https://open-meteo.com/en/docs): `wind_speed_10m` in knots, `wind_direction_10m`, and daily `sunrise` and `sunset`
+- [NOAA CO-OPS](https://api.tidesandcurrents.noaa.gov/api/prod/): hourly tide heights in feet above mean lower low water (checked against your range), and high and low tides
+
+All three are fetched 8 days ahead, so the weekend is in range from any day of the week. `wave_height` is the modeled open-water size and reads smaller than Surfline's breaking surf height; set your swell range in these numbers (compare them with what you see at the beach a few times) rather than converting.
+
+## Run it
+
+Requires Docker.
+
+```bash
+docker compose up -d --build
+```
+
+Open the web app at [localhost:8080](http://localhost:8080), pick a user name, then set up your spot in Settings.
+
+If ports 8080 or 8081 are taken on your machine:
+
+```bash
+WEB_PORT=18080 API_PORT=18081 docker compose up -d --build
+```
+
+To work on the page with live reload, run the backend with Docker and Vite on your machine (Node 20 or later); Vite forwards `/api` to `localhost:8081`:
+
+```bash
+cd web && npm install && npm run dev   # http://localhost:5173
+```
+
+List the spots:
+
+```bash
+curl localhost:8081/spots
+```
+
+Register (or update) a user. A first report is sent right away:
+
+```bash
+curl -X POST localhost:8081/preferences \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":"jc","spot_id":"manasquan","swell_ft":{"min":2,"max":4},"wind_kt":{"max":8},"tide_ft":{"min":1,"max":4.5},"notify_at":"06:30","timezone":"America/New_York"}'
+```
+
+Run the scheduled jobs on demand instead of waiting for cron (enabled by `ENABLE_JOB_API`, on by default in `docker-compose.yml`):
+
+```bash
+curl -X POST localhost:8081/jobs/daily
+curl -X POST localhost:8081/jobs/check
+```
+
+Without a notification channel configured, messages are printed to the `surfalert` log:
+
+```bash
+docker compose logs -f surfalert
+```
+
+Example output:
+
+```
+SwellWatch | Doheny State Beach, CA | Weekend Dec 12-13
+Consider moving your weekend plans to Sunday.
+
+Sat, Dec 12 — not good
+Closest at 9 AM: swell 1.6 ft (under 2), wind 11 kt (over 8), tide 2.3 ft
+
+Sun, Dec 13 — good
+• 7–9 AM: swell 2.4–2.9 ft, wind 3–6 kt, tide 1.8–3.2 ft
+• 1–4 PM: swell 3.4–3.5 ft, wind 2–4 kt, tide 1.3–3.6 ft
+
+Your ranges: swell 2–4 ft, wind up to 8 kt, tide 1–4.5 ft
+```
+
+A day whose daylight has already passed shows `already over` and counts as not good. A check alert starts with `Weekend update: the forecast changed.`
+
+### Notifications
+
+Messages go out on every channel the user lists in `contacts` and the server has enabled (`GET /channels`). With no enabled channel, they are printed to the `surfalert` log.
+
+Each channel implements `notify.Sender` in [`surfalert/notify`](surfalert/notify). Telegram and SMS (through Twilio) are implemented; email addresses are already validated, so adding email is one new `Sender` plus its configuration. Every delivery is recorded per report and channel, so when one channel fails and the message is retried, channels that already got it are skipped. Errors that a retry cannot fix (a blocked bot, a bad chat id, an invalid or unsubscribed phone number) are logged and not retried.
+
+#### SMS (Twilio)
+
+1. Create a [Twilio](https://www.twilio.com/try-twilio) account. From the Console home page, copy the **Account SID** (`AC...`) and **Auth Token**.
+2. Buy a phone number that can send SMS (Phone Numbers > Buy a number), or create a Messaging Service and add the number to it.
+3. To text US numbers, register the number: A2P 10DLC for a local number, or toll-free verification for a toll-free one (Messaging > Regulatory Compliance). Until that is approved, messages may be blocked. A trial account can only text numbers you have verified in the Console.
+4. Add to `.env` and restart with `docker compose up -d surfalert`:
+
+```bash
+TWILIO_ACCOUNT_SID=AC...
+TWILIO_AUTH_TOKEN=...
+TWILIO_FROM=+15551234567   # or the Messaging Service SID, MG...
+```
+
+5. Enter your phone number in Settings, or send `"contacts":{"sms":"+15557654321"}` in your preferences.
+
+Typographic characters in the report (dashes, bullets) are sent as plain ASCII, so each text stays in the GSM-7 encoding of 160 characters per segment. A full report is still several segments, and Twilio bills each one. A user who replies STOP is unsubscribed by Twilio, and later sends to that number fail permanently.
+
+#### Telegram
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
+2. Send your bot any message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy `result[0].message.chat.id`.
+3. Put `TELEGRAM_BOT_TOKEN=<TOKEN>` in a `.env` file next to `docker-compose.yml` and restart: `docker compose up -d surfalert`.
+4. Save your chat id in your preferences:
+
+```bash
+curl -X POST localhost:8081/preferences \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":"jc","spot_id":"manasquan","swell_ft":{"min":2,"max":4},"wind_kt":{"max":8},"tide_ft":{"min":1,"max":4.5},"contacts":{"telegram":"<CHAT_ID>"}}'
+```
+
+The first report arrives within a few seconds.
+
+## API
+
+| Method and path | Description |
+| --- | --- |
+| `GET /spots` | List the spots |
+| `GET /channels` | Notification channels enabled on this server |
+| `GET /spots/{spot_id}/forecast?swell_min_ft=&swell_max_ft=&wind_min_kt=&wind_max_kt=&tide_min_ft=&tide_max_ft=` | Hour-by-hour forecast from the current hour on, each hour checked against the ranges (`good`, `daylight`, and `misses` such as `wind 11 kt (over 8)`), plus the next 8 tides and the weekend plan. A metric with neither bound given uses its default range. Use it to preview settings before saving them |
+| `POST /preferences` | Create or update a user; queues a first report and returns `next_daily_at` |
+| `GET /preferences/{user_id}` | A user's preferences, plus `last_weekend` and `last_verdict` (what they were last told) and `next_daily_at` (when the next daily report is due) |
+| `DELETE /preferences/{user_id}` | Unsubscribe a user and delete their reports (204) |
+| `GET /reports/{user_id}?limit=10` | The user's reports, newest first (`limit` 1–50) |
+| `POST /jobs/{daily\|check}` | Run a job for every user now (`daily` sends to everyone regardless of their time); only when `ENABLE_JOB_API=true` |
+| `GET /healthz` | Liveness |
+| `/mcp` | MCP server for Claude (see below); only when `MCP_USER` is set |
+
+```bash
+curl localhost:8081/preferences/jc
+curl 'localhost:8081/reports/jc?limit=1'
+curl 'localhost:8081/spots/manasquan/forecast?swell_min_ft=2&swell_max_ft=4&wind_max_kt=8&tide_min_ft=1&tide_max_ft=4.5'
+```
+
+There is no authentication yet: anyone who knows a `user_id` can read or change that user. Add it before exposing the API publicly.
+
+## Claude (MCP)
+
+surfalert serves an MCP server over Streamable HTTP at `http://localhost:8081/mcp`, so Claude can check the forecast and change your settings in conversation. There is no login yet: every tool acts as the user in `MCP_USER` (`jc` in `docker-compose.yml`), so keep it on your own machine.
+
+| Tool | What it does |
+| --- | --- |
+| `list_spots` | The spots and their ids |
+| `get_my_settings` | Your spot, ranges, daily report time and next report |
+| `get_weekend_forecast` | The weekend verdict, the same report text Telegram shows, daylight hours and tides. Uses your ranges; takes an optional `spot_id` to check another spot. Fetches the newest data first (see below); `refresh: false` uses the cached copy instead, which is faster. If the sources do not respond, it fails with a timeout rather than answering with older data |
+| `update_my_settings` | Change only the fields given; then a confirmation and the latest report go to your Telegram, as when saving on the website |
+| `get_recent_reports` | The reports you were sent, newest first |
+
+Connect it from Claude Code:
+
+```bash
+claude mcp add --transport http swellwatch http://localhost:8081/mcp
+```
+
+Or from Claude Desktop, through the `mcp-remote` bridge (needs Node.js), in `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "swellwatch": { "command": "npx", "args": ["-y", "mcp-remote", "http://localhost:8081/mcp"] }
+  }
+}
+```
+
+## Preferences
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `user_id` | required | Your id |
+| `spot_id` | required | One of `GET /spots` |
+| `swell_ft` | `{"min": 2, "max": 4}` | Swell (Open-Meteo `wave_height`) in feet |
+| `wind_kt` | `{"max": 8}` | Wind speed in knots |
+| `tide_ft` | `{"min": 1, "max": 4.5}` | Tide height in feet above mean lower low water; may be negative |
+| `notify_at` | `"06:00"` | When the daily report goes out, as 24-hour `HH:MM` |
+| `timezone` | the spot's time zone | IANA time zone for `notify_at`, like `America/Los_Angeles` or `America/New_York` (abbreviations such as `PST` are not accepted) |
+| `contacts` | none | Map of channel to address: `telegram` (chat id), `email`, `sms` (E.164, like `+15551234567`). Each channel must be enabled on the server |
+
+Each range takes an optional `min` and `max`, both inclusive; a missing bound means no limit on that side, and a range left out entirely (or sent as `{}`) gets the default. `min` must not exceed `max`, and swell and wind bounds must not be negative.
+
+`POST /preferences` replaces everything for the user, so send the whole object, ranges and contacts included, each time. A frontend can load the current values with `GET /preferences/{user_id}`, preview new ones with `GET /spots/{spot_id}/forecast`, and save with `POST /preferences`.
+
+## Configuration
+
+| Variable | Default | Service |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | empty (Telegram disabled) | surfalert |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM` | empty (SMS disabled) | surfalert; all three are needed. `TWILIO_FROM` is the sending number in E.164 or a Messaging Service SID (`MG...`) |
+| `REPORT_RETENTION` | `720h` | surfalert; stored reports and delivery records older than this are deleted by MongoDB TTL indexes. To change it later, drop the `generated_at_ttl` and `sent_at_ttl` indexes first |
+| `ENABLE_JOB_API` | `false` in the binary, `true` in `docker-compose.yml` | surfalert |
+| `SURFSERVICE_URL` | `http://surfservice:8082` | surfalert |
+| `MCP_USER` | empty (MCP off) in the binary, `jc` in `docker-compose.yml` | surfalert; the user every MCP tool acts as. Local use only until there is a login |
+| `REFRESH_INTERVAL` | `3h` | surfservice; how often each spot is re-fetched and compared with the cache. Runs at multiples of the interval in UTC (00:00, 03:00, ...) and once at startup |
+| `CACHE_TTL` | `6h` | surfservice; must be longer than `REFRESH_INTERVAL`. The refresher keeps the cache warm, so this only matters if it stops (keys `surf:conditions:v2:<spot_id>` and `surf:hash:v2:<spot_id>`) |
+| `PORT` | `8081` / `8082` | surfalert / surfservice |
+| `WEB_PORT`, `API_PORT`, `MONGO_PORT` | `8080`, `8081`, `27019` | docker-compose; host ports for the web app, the API and MongoDB |
+
+## Forecast refresh and change alerts
+
+Every `REFRESH_INTERVAL` (3 hours), `surfservice` fetches every spot from the APIs and fingerprints the result (a SHA-256 of the data, ignoring the fetch time):
+
+| Data compared with the cache | Cache | Users |
+| --- | --- | --- |
+| Changed (or nothing cached yet) | Replaced with the new data | A `SpotUpdate` goes on `surf_spot_update_queue`; `surfalert` queues a check for every user of the spot, and each user is notified only if their weekend verdict changed |
+| Unchanged | Kept as is; only its expiry is extended | Nobody is re-checked |
+
+Daily reports do not depend on this: each user gets one at their own time, read from the cache. Wind models such as NOAA's HRRR update hourly, so most refreshes count as changed; the verdict check is what keeps users from hearing about small changes. If an update cannot be published, the fingerprint is dropped so the next refresh announces the change again.
+
+Each request to the forecast sources is retried up to 3 times, after 1, 2 and 4 seconds, when the failure is likely to pass: a network error, a timeout (10 seconds per attempt), a 5xx (NOAA sometimes answers 504) or a 429. Other errors, such as a 400, fail at once. A refresh as a whole is limited to 45 seconds. If NOAA still fails, the cached tides are kept: tide predictions are astronomical and do not change between fetches.
+
+A refresh can also be forced for one spot, through `get_weekend_forecast` in Claude (it refreshes unless given `refresh: false`), or surfservice's internal `POST /refresh/{spot_id}`. It fetches right away, however recently the spot was fetched, and then runs the same steps as the scheduled refresh: the cache is replaced only if the data changed, and a change it finds reaches the spot's users the same way. If it fails after the retries, `POST /refresh` answers 504 and the cache is left as it was; Claude is told the request timed out and to try again in a few minutes. surfalert waits up to 50 seconds for it, longer than the 45-second refresh limit, so surfservice always gets to answer.
+
+## Daily schedule
+
+Each user document stores `next_daily_at`, the next moment their report is due, computed from `notify_at` in their `timezone` (daylight saving included). Once a minute `surfalert` finds the users that are due, claims each one by moving `next_daily_at` to the following day only if it still holds the value it read, and queues the report. The claim is a single conditional update, so two `surfalert` instances never send the same report twice. If `surfalert` was down at a user's time, the report goes out once when it comes back.
+
+## Tests
+
+```bash
+docker run --rm -v "$PWD":/src -w /src golang:1.26-alpine go test ./...
+```
+
+## Adding a spot
+
+Spots live in [`shared/spots.go`](shared/spots.go). Each needs coordinates, the nearest NOAA tide station id, and a time zone. The tide station must be a reference station with hourly predictions: subordinate stations (type `S` in NOAA's station list) only publish highs and lows, so pick the nearest reference station instead; the compass direction the beach faces is kept for reference but no longer used by the weekend rule. Every spot gets its own cache entry, so users of the same spot share one fetch.
+
+## Plan
+
+推荐：AWS ECS Fargate，现有代码几乎不用改  
+
+用户 → [https://swellwatch.你的域名](https://swellwatch.你的域名)  
+         │  
+        ALB（负载均衡，ACM 免费证书）  
+         │  
+   ┌─────┴──────────────────────────┐  
+   │ ECS Fargate                     │  
+   │  web（Caddy，/api 转发给 surfalert） │  
+   │  surfalert                      │  
+   │  surfservice + Redis（同一个任务）  │  
+   └─────┬──────────────────────────┘  
+         │  
+   Amazon MQ（托管 RabbitMQ）    MongoDB Atlas M0（选 AWS 区域，免费）  
+组件	用什么	说明  
+运行服务	ECS Fargate	用 AWS 的公司里非常常见，概念比 k8s 少很多  
+消息	Amazon MQ（RabbitMQ 引擎），最小规格	代码不用改，只要把连接地址换成 amqps://  
+缓存	Redis 作为 sidecar 和 surfservice 放在同一个任务里	不额外开 ElastiCache，省钱。它只是缓存，重启丢了也没关系  
+数据库	Atlas M0	免费，自带备份  
+入口	ALB + ACM 证书 + Route 53 域名	正式的 HTTPS  
+镜像	ECR	版本化的镜像仓库  
+密钥	Secrets Manager	存 Telegram token 和 MQ 密码  
+日志	CloudWatch Logs	ECS 自带，不用额外配置  
+基础设施	Terraform	大约一两百行  
+CI/CD	GitHub Actions，用 OIDC 登录 AWS	跑测试 → 构建 → 推到 ECR → 更新 ECS 服务。不在 GitHub 里存长期的 AWS 密钥，企业很看重这一点  
+省钱的小技巧：不用 NAT Gateway，把任务放在公有子网里，用安全组限制只有 ALB 能访问它们。这样每月能省三十多美元。
+
+- Deployed on **AWS ECS Fargate** behind an ALB with ACM TLS, using Amazon MQ and MongoDB Atlas; defined all infrastructure in **Terraform** and shipped through **GitHub Actions with OIDC** (no long-lived AWS keys).
+- Exposed forecasts and settings as an **MCP server**, so Claude can check conditions and update a user's alerts in conversation; added Google sign-in.

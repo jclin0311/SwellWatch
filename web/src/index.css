@@ -1,0 +1,75 @@
+@import "tailwindcss";
+
+/* A calm, outdoorsy palette: warm paper, forest green, sage, sand and sea. */
+@theme {
+  --font-serif: "Lora", Georgia, serif;
+  --font-sans: "Nunito", ui-sans-serif, system-ui, sans-serif;
+
+  --color-paper: #f3eee1;
+  --color-card: #fbf8f0;
+  --color-line: #e5ddca;
+  --color-ink: #3b3a2f;
+  --color-muted: #827e6b;
+  --color-cream: #f3eee1;
+
+  --color-forest: #3e5a3d;
+  --color-forest-deep: #2f4630;
+  --color-moss: #6b8a58;
+  --color-sage: #a8bb91;
+  --color-sage-soft: #e4ebd8;
+
+  --color-sand: #ebe1c9;
+  --color-wood: #9a7650;
+  --color-wood-deep: #7a5a3a;
+
+  --color-sea: #5f8c89;
+  --color-sea-soft: #dde9e5;
+
+  --color-clay: #b77a5c;
+  --color-clay-soft: #f4e4d8;
+}
+
+@layer base {
+  html {
+    background: var(--color-paper);
+    color: var(--color-ink);
+  }
+  body {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-serif);
+  }
+}
+
+.card {
+  border-radius: 1.5rem;
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  box-shadow:
+    0 1px 0 rgb(60 50 30 / 0.04),
+    0 10px 30px -18px rgb(60 50 30 / 0.25);
+}
+
+.field {
+  width: 100%;
+  border-radius: 0.9rem;
+  border: 1px solid var(--color-line);
+  background: #fffdf8;
+  padding: 0.55rem 0.8rem;
+  color: var(--color-ink);
+  outline: none;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+.field:focus {
+  border-color: var(--color-moss);
+  box-shadow: 0 0 0 3px rgb(107 138 88 / 0.18);
+}
+.field::placeholder {
+  color: #b3ad98;
+}

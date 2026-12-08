@@ -1,0 +1,6 @@
+.env
+/surfservice/surfservice
+/surfalert/surfalert
+/web/node_modules
+/web/dist
+.DS_Store

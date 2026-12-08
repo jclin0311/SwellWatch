@@ -1,0 +1,83 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "127.0.0.1:15673:15672" # management UI (guest / guest)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mongo:
+    image: mongo:7
+    ports:
+      - "127.0.0.1:27019:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  surfservice:
+    build:
+      context: .
+      args:
+        SERVICE: surfservice
+    environment:
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      REDIS_ADDR: redis:6379
+      # Every REFRESH_INTERVAL each spot is re-fetched; if its data changed, the
+      # cache is replaced and its users are re-checked. CACHE_TTL must be longer.
+      REFRESH_INTERVAL: 3h
+      CACHE_TTL: 6h
+      PORT: "8082" # internal forecast API, reached only by surfalert
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  surfalert:
+    build:
+      context: .
+      args:
+        SERVICE: surfalert
+    ports:
+      - "${API_PORT:-8081}:8081"
+    environment:
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      MONGO_URI: mongodb://mongo:27017
+      SURFSERVICE_URL: http://surfservice:8082
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      # Sending number in E.164 (+15551234567) or a Messaging Service SID (MG...)
+      TWILIO_FROM: ${TWILIO_FROM:-}
+      REPORT_RETENTION: 720h
+      # POST /jobs/{kind} runs the cron jobs on demand. Keep it off anywhere public.
+      ENABLE_JOB_API: ${ENABLE_JOB_API:-true}
+      # Turns on the MCP server at /mcp. There is no login yet, so every tool acts
+      # as this one user: local use only. Set MCP_USER= (empty) to turn it off.
+      MCP_USER: ${MCP_USER-jc}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+
+  # The web page. Caddy serves the built files and forwards /api/* to surfalert.
+  web:
+    build: ./web
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      - surfalert

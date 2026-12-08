@@ -1,0 +1,16 @@
+# Serves the built page and forwards /api/* to surfalert with the prefix removed,
+# so the browser talks to a single origin and no CORS is needed.
+:80 {
+	encode gzip
+
+	handle_path /api/* {
+		reverse_proxy surfalert:8081
+	}
+
+	handle {
+		root * /srv
+		# Page routes such as /settings are handled by the app, so serve index.html for them.
+		try_files {path} /index.html
+		file_server
+	}
+}
