@@ -4,3 +4,10 @@
 /web/node_modules
 /web/dist
 .DS_Store
+
+# Terraform: state can hold secrets (it lives in S3, never in git); tfvars holds your email
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+infra/terraform.tfvars
+infra/tfplan

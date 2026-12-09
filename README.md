@@ -301,32 +301,39 @@ Spots live in [`shared/spots.go`](shared/spots.go). Each needs coordinates, the 
 
 ## Plan
 
-推荐：AWS ECS Fargate，现有代码几乎不用改  
+部署到 AWS：CloudFront + S3 + ECS Fargate，不用买域名，现有代码基本不用改。
 
-用户 → [https://swellwatch.你的域名](https://swellwatch.你的域名)  
-         │  
-        ALB（负载均衡，ACM 免费证书）  
-         │  
-   ┌─────┴──────────────────────────┐  
-   │ ECS Fargate                     │  
-   │  web（Caddy，/api 转发给 surfalert） │  
-   │  surfalert                      │  
-   │  surfservice + Redis（同一个任务）  │  
-   └─────┬──────────────────────────┘  
-         │  
-   Amazon MQ（托管 RabbitMQ）    MongoDB Atlas M0（选 AWS 区域，免费）  
-组件	用什么	说明  
-运行服务	ECS Fargate	用 AWS 的公司里非常常见，概念比 k8s 少很多  
-消息	Amazon MQ（RabbitMQ 引擎），最小规格	代码不用改，只要把连接地址换成 amqps://  
-缓存	Redis 作为 sidecar 和 surfservice 放在同一个任务里	不额外开 ElastiCache，省钱。它只是缓存，重启丢了也没关系  
-数据库	Atlas M0	免费，自带备份  
-入口	ALB + ACM 证书 + Route 53 域名	正式的 HTTPS  
-镜像	ECR	版本化的镜像仓库  
-密钥	Secrets Manager	存 Telegram token 和 MQ 密码  
-日志	CloudWatch Logs	ECS 自带，不用额外配置  
-基础设施	Terraform	大约一两百行  
-CI/CD	GitHub Actions，用 OIDC 登录 AWS	跑测试 → 构建 → 推到 ECR → 更新 ECS 服务。不在 GitHub 里存长期的 AWS 密钥，企业很看重这一点  
-省钱的小技巧：不用 NAT Gateway，把任务放在公有子网里，用安全组限制只有 ALB 能访问它们。这样每月能省三十多美元。
+```
+浏览器 ──HTTPS──▶ CloudFront（https://dxxxx.cloudfront.net，自带证书）
+                  │
+                  ├─ /api/*  ──▶ 内部 ALB（通过 VPC origin，不暴露公网）──▶ surfalert
+                  │                                                         │ Cloud Map 内部 DNS
+                  │                                                         ▼
+                  │                                                   surfservice + Redis
+                  └─ 其他路径 ──▶ S3（私有，构建好的 React 文件）
 
-- Deployed on **AWS ECS Fargate** behind an ALB with ACM TLS, using Amazon MQ and MongoDB Atlas; defined all infrastructure in **Terraform** and shipped through **GitHub Actions with OIDC** (no long-lived AWS keys).
-- Exposed forecasts and settings as an **MCP server**, so Claude can check conditions and update a user's alerts in conversation; added Google sign-in.
+RabbitMQ 跑在 Fargate 上 · 托管服务：MongoDB Atlas M0 · Secrets Manager · CloudWatch Logs
+```
+
+| 组件 | 用什么 | 说明 |
+| --- | --- | --- |
+| 入口和 HTTPS | CloudFront 默认域名 | 不买域名；页面和 API 在同一个域名下，登录 cookie 和 Google 回调都能用 |
+| 前端 | S3 + CloudFront | bucket 私有，只有 CloudFront 能读；一个 CloudFront Function 把 `/settings` 这类页面路径改写成 `index.html`，不影响 `/api` |
+| API 入口 | 内部 ALB | 只有 CloudFront 能访问到 |
+| 运行服务 | ECS Fargate，ARM（Graviton） | 三个任务：surfalert；surfservice + Redis sidecar（Redis 只是缓存，丢了会重新抓）；RabbitMQ。各 1 个实例 |
+| 服务发现 | Cloud Map | `surfservice.swellwatch.local`、`rabbitmq.swellwatch.local` |
+| 消息 | RabbitMQ 官方镜像，作为 Fargate 服务（0.25 vCPU / 1 GB） | 代码不改。没用 Amazon MQ：这里最小的 RabbitMQ 规格是 `mq.m7g.medium`，每月约 $85，自己跑约 $12。代价是任务被替换时队列里还没处理的消息会丢，影响很小 |
+| 数据库 | MongoDB Atlas M0 | 免费，和 AWS 同区域 |
+| 登录 | Google 登录 + `ALLOWED_EMAILS` | 只放行自己的邮箱 |
+| 不上云 | MCP、`/jobs` | 没有自己的登录，只在本地开 |
+| 密钥 | Secrets Manager | Telegram token、Google client secret、Atlas 连接串、RabbitMQ 密码和连接串 |
+| 日志 | CloudWatch Logs | 保留 7 天 |
+| 基础设施 | Terraform，state 存在 S3 | 区域 `us-east-2`（新版简化账号被 SCP 限制只能用这个区域） |
+| CI/CD | GitHub Actions，用 OIDC 登录 AWS | 测试 → 构建 arm64 镜像推到 ECR → 更新 ECS → 前端 `s3 sync` → 刷新 `index.html` 缓存。GitHub 里不存长期的 AWS 密钥 |
+
+省钱：任务放在公有子网里，不用 NAT Gateway（每月省三十多美元），安全组只放行 ALB。估计每月约 $55（不到 $2/天），录完 demo 就 `terraform destroy`。
+
+本地不变：`docker compose` 里由 Caddy 代替 CloudFront + S3（提供页面、把 `/api` 转给 surfalert）。
+
+- Deployed on **AWS ECS Fargate** (Graviton) behind CloudFront, with the React frontend on S3 and the API on an internal ALB, with RabbitMQ on Fargate and MongoDB Atlas; defined all infrastructure in **Terraform** and shipped through **GitHub Actions with OIDC** (no long-lived AWS keys).
+- Added **Google sign-in** (OpenID Connect with PKCE, hashed server-side sessions), and exposed forecasts and settings as an **MCP server**, so Claude can check conditions and update a user's alerts in conversation.

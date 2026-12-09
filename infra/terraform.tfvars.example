@@ -1,0 +1,4 @@
+# Copy to terraform.tfvars (git ignores it) and fill in.
+google_client_id = "1234567890-abc.apps.googleusercontent.com"
+# Optional: only these Google accounts may sign in. Leave it out to let anyone in.
+# allowed_emails = "you@gmail.com"

@@ -121,6 +121,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("open publish channel: %v", err)
 	}
+	shared.WatchConnection(conn, publisher)
 	log.Println("connected to RabbitMQ")
 
 	// Notification channels. Each one is enabled by its own configuration; add
@@ -207,7 +208,7 @@ func main() {
 		log.Printf("MCP server enabled at /mcp, acting as user %q", a.mcpUser)
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	server := &http.Server{Addr: ":" + port, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	server := &http.Server{Addr: ":" + port, Handler: withAPIPrefix(mux), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen on %s: %v", server.Addr, err)
@@ -270,6 +271,16 @@ func createIndexes(ctx context.Context, users, reports, deliveries *mongo.Collec
 		}
 	}
 	return nil
+}
+
+// withAPIPrefix serves every route both as is (/me) and under /api (/api/me).
+// The page calls /api/...: locally Caddy and Vite remove the prefix before
+// forwarding, while CloudFront in the cloud forwards the path unchanged.
+func withAPIPrefix(h http.Handler) http.Handler {
+	root := http.NewServeMux()
+	root.Handle("/api/", http.StripPrefix("/api", h))
+	root.Handle("/", h)
+	return root
 }
 
 // GET /spots lists the spots users can pick.

@@ -1,0 +1,142 @@
+# Test, then deploy SwellWatch to AWS on every push to main.
+#
+#   test   Go vet and tests, and the page's type check and build
+#   images build the two services for ARM (on an ARM runner) and push them to ECR,
+#          tagged with the commit
+#   deploy point each ECS service at its new image and wait until it is healthy;
+#          a failing deploy rolls back by itself (deployment circuit breaker)
+#   web    upload the built page to S3 and clear CloudFront's cache
+#
+# AWS access is OpenID Connect: GitHub proves which repository and branch is
+# running, and AWS lets exactly that assume the deploy role (infra/github.tf).
+# No AWS key is stored in GitHub. The repository variables come from
+# `terraform output github_variables`.
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # run it by hand from the Actions tab
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false # never stop a deploy halfway; queue the next one
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm run build # tsc type check, then vite build
+        working-directory: web
+
+  images:
+    needs: test
+    runs-on: ubuntu-24.04-arm # the tasks run on ARM (Graviton): build natively, no emulation
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS with OIDC
+    strategy:
+      matrix:
+        service: [surfalert, surfservice]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: SERVICE=${{ matrix.service }}
+          platforms: linux/arm64
+          push: true
+          tags: ${{ vars.ECR_REGISTRY }}/swellwatch/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          provenance: false # one plain image per tag, which ECR's lifecycle policy counts simply
+
+  deploy:
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        service: [surfalert, surfservice]
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      # Start from the newest task definition, which Terraform keeps up to date
+      # (environment, secrets, CPU), and change only the image.
+      - name: Current task definition
+        run: |
+          aws ecs describe-task-definition --task-definition swellwatch-${{ matrix.service }} \
+            --query taskDefinition > task-definition.json
+      - id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ matrix.service }}
+          image: ${{ vars.ECR_REGISTRY }}/swellwatch/${{ matrix.service }}:${{ github.sha }}
+      - uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          service: ${{ matrix.service }}
+          wait-for-service-stability: true
+          wait-for-minutes: 15
+
+  web:
+    needs: deploy # the new page goes out once the new API is up
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Upload to S3
+        working-directory: web/dist
+        run: |
+          # Files under assets/ have a content hash in their name: cache them for a year.
+          aws s3 sync assets "s3://${{ vars.WEB_BUCKET }}/assets" --delete \
+            --cache-control "public, max-age=31536000, immutable"
+          # Everything else (index.html, favicon) keeps its name: browsers check for a new copy.
+          aws s3 sync . "s3://${{ vars.WEB_BUCKET }}" --delete --exclude "assets/*" \
+            --cache-control "no-cache"
+      - name: Clear CloudFront's cache
+        run: |
+          aws cloudfront create-invalidation --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --paths "/*" --query Invalidation.Id --output text

@@ -26,6 +26,28 @@ func DialRabbitMQ(url string) (*amqp.Connection, error) {
 	return nil, fmt.Errorf("could not connect to RabbitMQ: %w", lastErr)
 }
 
+// ExitOnClose ends the process when a RabbitMQ connection or channel closes
+// unexpectedly: the broker restarted, the network dropped, or a channel error
+// closed a channel. The services do not reconnect by themselves; Docker
+// (restart: unless-stopped) or ECS starts a fresh process, which connects again
+// and redelivers any unacknowledged messages. A Close made by the service
+// itself, during shutdown, reports nil and is ignored.
+func ExitOnClose(what string, closed chan *amqp.Error) {
+	go func() {
+		if err := <-closed; err != nil {
+			log.Fatalf("RabbitMQ %s closed: %v; exiting so the service restarts and reconnects", what, err)
+		}
+	}()
+}
+
+// WatchConnection calls ExitOnClose for the connection, which logs why it
+// closed, and for the publish channel, which can close on its own while the
+// connection stays up. The consume loops exit when their channel closes.
+func WatchConnection(conn *amqp.Connection, p *Publisher) {
+	ExitOnClose("connection", conn.NotifyClose(make(chan *amqp.Error, 1)))
+	ExitOnClose("publish channel", p.ch.NotifyClose(make(chan *amqp.Error, 1)))
+}
+
 // DeclareQueues declares durable work queues that dead-letter rejected messages.
 // Both services call it, so startup order does not matter.
 func DeclareQueues(ch *amqp.Channel) error {

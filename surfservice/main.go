@@ -71,6 +71,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("open publish channel: %v", err)
 	}
+	shared.WatchConnection(conn, publisher)
 
 	deliveries, err := consumeCh.Consume(shared.RequestQueue, "", false, false, false, false, nil)
 	if err != nil {
