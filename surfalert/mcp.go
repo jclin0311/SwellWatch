@@ -3,9 +3,9 @@ package main
 // MCP server for Claude and other MCP clients, served over Streamable HTTP at /mcp.
 //
 // The tools reuse what the website uses (savePreferences, loadUser,
-// recentReports and surfservice's forecast), so both behave the same. There is
-// no login yet: every tool acts as the user named by MCP_USER, so only turn it
-// on where you alone can reach it, such as your own machine.
+// recentReports and surfservice's forecast), so both behave the same. Every
+// request carries an OAuth access token (auth/oauth.go), and each tool acts on the
+// account that token belongs to, never anyone else's.
 
 import (
 	"context"
@@ -143,11 +143,15 @@ func settingsView(p shared.UserPreferences, next time.Time) settingsOut {
 	return out
 }
 
-func (a *app) toolGetSettings(ctx context.Context, _ *mcp.CallToolRequest, _ noInput) (*mcp.CallToolResult, settingsOut, error) {
-	u, err := a.loadUser(ctx, a.mcpUser)
+func (a *app) toolGetSettings(ctx context.Context, req *mcp.CallToolRequest, _ noInput) (*mcp.CallToolResult, settingsOut, error) {
+	userID, err := mcpUser(req)
+	if err != nil {
+		return nil, settingsOut{}, err
+	}
+	u, err := a.loadUser(ctx, userID)
 	switch {
 	case errors.Is(err, mongo.ErrNoDocuments):
-		return nil, settingsOut{}, fmt.Errorf("user %q has no settings yet: save them on the website, or with update_my_settings (spot_id is required the first time)", a.mcpUser)
+		return nil, settingsOut{}, errors.New("the user has no settings yet: save them on the website, or with update_my_settings (spot_id is required the first time)")
 	case err != nil:
 		return nil, settingsOut{}, fmt.Errorf("load settings: %w", err)
 	}
@@ -163,11 +167,15 @@ type settingsIn struct {
 	TimeZone string        `json:"timezone,omitempty" jsonschema:"IANA time zone of notify_at, for example America/New_York"`
 }
 
-func (a *app) toolUpdateSettings(ctx context.Context, _ *mcp.CallToolRequest, in settingsIn) (*mcp.CallToolResult, settingsOut, error) {
-	u, err := a.loadUser(ctx, a.mcpUser)
+func (a *app) toolUpdateSettings(ctx context.Context, req *mcp.CallToolRequest, in settingsIn) (*mcp.CallToolResult, settingsOut, error) {
+	userID, err := mcpUser(req)
+	if err != nil {
+		return nil, settingsOut{}, err
+	}
+	u, err := a.loadUser(ctx, userID)
 	switch {
 	case errors.Is(err, mongo.ErrNoDocuments):
-		u = userDoc{UserPreferences: shared.UserPreferences{UserID: a.mcpUser}}
+		u = userDoc{UserPreferences: shared.UserPreferences{UserID: userID}}
 	case err != nil:
 		return nil, settingsOut{}, fmt.Errorf("load settings: %w", err)
 	}
@@ -257,8 +265,12 @@ type forecastOut struct {
 	Tides        []tideOut   `json:"upcoming_tides"`
 }
 
-func (a *app) toolForecast(ctx context.Context, _ *mcp.CallToolRequest, in forecastIn) (*mcp.CallToolResult, forecastOut, error) {
-	u, err := a.loadUser(ctx, a.mcpUser)
+func (a *app) toolForecast(ctx context.Context, req *mcp.CallToolRequest, in forecastIn) (*mcp.CallToolResult, forecastOut, error) {
+	userID, err := mcpUser(req)
+	if err != nil {
+		return nil, forecastOut{}, err
+	}
+	u, err := a.loadUser(ctx, userID)
 	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, forecastOut{}, fmt.Errorf("load settings: %w", err)
 	}
@@ -437,7 +449,11 @@ var reportKinds = map[string]string{
 	shared.KindSaved: "after saving settings",
 }
 
-func (a *app) toolRecentReports(ctx context.Context, _ *mcp.CallToolRequest, in reportsIn) (*mcp.CallToolResult, reportsOut, error) {
+func (a *app) toolRecentReports(ctx context.Context, req *mcp.CallToolRequest, in reportsIn) (*mcp.CallToolResult, reportsOut, error) {
+	userID, err := mcpUser(req)
+	if err != nil {
+		return nil, reportsOut{}, err
+	}
 	limit := in.Limit
 	if limit == 0 {
 		limit = 3
@@ -446,10 +462,10 @@ func (a *app) toolRecentReports(ctx context.Context, _ *mcp.CallToolRequest, in 
 		return nil, reportsOut{}, errors.New("limit must be between 1 and 10")
 	}
 	tz := "UTC"
-	if u, err := a.loadUser(ctx, a.mcpUser); err == nil {
+	if u, err := a.loadUser(ctx, userID); err == nil {
 		tz = u.TimeZone
 	}
-	reports, err := a.recentReports(ctx, a.mcpUser, limit)
+	reports, err := a.recentReports(ctx, userID, limit)
 	if err != nil {
 		return nil, reportsOut{}, fmt.Errorf("load reports: %w", err)
 	}
@@ -466,6 +482,15 @@ func (a *app) toolRecentReports(ctx context.Context, _ *mcp.CallToolRequest, in 
 }
 
 // ---- helpers ----
+
+// mcpUser is the user a tool call acts as: the owner of the request's access
+// token, which the auth package checked before the call got here.
+func mcpUser(req *mcp.CallToolRequest) (string, error) {
+	if req != nil && req.Extra != nil && req.Extra.TokenInfo != nil && req.Extra.TokenInfo.UserID != "" {
+		return req.Extra.TokenInfo.UserID, nil
+	}
+	return "", errors.New("not signed in: connect SwellWatch again")
+}
 
 // checkSpot rejects an unknown spot id, naming the valid ones.
 func checkSpot(id string) error {

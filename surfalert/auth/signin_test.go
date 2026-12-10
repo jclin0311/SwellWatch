@@ -1,4 +1,4 @@
-package main
+package auth
 
 import (
 	"context"
@@ -14,8 +14,8 @@ import (
 
 // testSignIn is a configured sign-in whose token endpoint is tokenURL and whose
 // ID token check returns claims.
-func testSignIn(tokenURL, allowed string, claims googleClaims) *signIn {
-	return &signIn{
+func testSignIn(tokenURL, allowed string, claims googleClaims) *SignIn {
+	return &SignIn{
 		oauth: &oauth2.Config{
 			ClientID:     "client-id",
 			ClientSecret: "client-secret",
@@ -78,7 +78,7 @@ func TestLoginSendsTheBrowserToGoogleWithStateNonceAndPKCE(t *testing.T) {
 	}
 
 	c := cookieNamed(t, rec.Result(), oauthCookie)
-	state, nonce, verifier, ok := splitSignInCookie(c.Value)
+	state, nonce, verifier, _, ok := splitSignInCookie(c.Value)
 	if !ok || state != q.Get("state") || nonce != q.Get("nonce") {
 		t.Errorf("cookie %q does not hold the state and nonce sent to Google", c.Value)
 	}
@@ -91,7 +91,7 @@ func TestLoginSendsTheBrowserToGoogleWithStateNonceAndPKCE(t *testing.T) {
 }
 
 func TestSignInWithoutGoogleConfiguredExplainsItself(t *testing.T) {
-	s := &signIn{publicURL: "http://localhost:8080"}
+	s := &SignIn{publicURL: "http://localhost:8080"}
 	for _, path := range []string{"/auth/google/login", "/auth/google/callback?code=x&state=y"} {
 		rec := httptest.NewRecorder()
 		h := s.handleLogin
@@ -124,7 +124,7 @@ func googleTokenServer(t *testing.T, wantVerifier string) *httptest.Server {
 	return srv
 }
 
-func callback(s *signIn, query, cookie string) *httptest.ResponseRecorder {
+func callback(s *SignIn, query, cookie string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodGet, "/auth/google/callback?"+query, nil)
 	if cookie != "" {
 		req.AddCookie(&http.Cookie{Name: oauthCookie, Value: cookie})
@@ -192,8 +192,8 @@ func TestCallbackChecksTheIDToken(t *testing.T) {
 }
 
 func TestSignedInRoutesNeedASession(t *testing.T) {
-	s := &signIn{publicURL: "http://localhost:8080"}
-	h := s.signedIn(func(w http.ResponseWriter, _ *http.Request, _ account) {
+	s := &SignIn{publicURL: "http://localhost:8080"}
+	h := s.SignedIn(func(w http.ResponseWriter, _ *http.Request, _ Account) {
 		t.Error("handler ran without a session")
 	})
 	rec := httptest.NewRecorder()
@@ -204,7 +204,7 @@ func TestSignedInRoutesNeedASession(t *testing.T) {
 }
 
 func TestCookiesAreSecureOnHTTPS(t *testing.T) {
-	s := newSignIn("", "", "https://swellwatch.example.com/", "", nil, nil)
+	s := NewSignIn("", "", "https://swellwatch.example.com/", "", nil, nil)
 	if !s.cookie(sessionCookie, "v", sessionLength).Secure {
 		t.Error("cookie not Secure behind an https PUBLIC_URL")
 	}
@@ -214,11 +214,11 @@ func TestCookiesAreSecureOnHTTPS(t *testing.T) {
 }
 
 func TestAllowedEmails(t *testing.T) {
-	open := &signIn{allowed: parseAllowed("")}
+	open := &SignIn{allowed: parseAllowed("")}
 	if !open.mayEnter("anyone@example.com") {
 		t.Error("an empty ALLOWED_EMAILS should let anyone in")
 	}
-	s := &signIn{allowed: parseAllowed("JC@example.com, friend@example.com")}
+	s := &SignIn{allowed: parseAllowed("JC@example.com, friend@example.com")}
 	for email, want := range map[string]bool{
 		"jc@example.com":     true, // case does not matter
 		"friend@example.com": true,
@@ -253,5 +253,26 @@ func TestSessionTokensAreStoredHashed(t *testing.T) {
 	}
 	if hashToken(a) == a || hashToken(a) != hashToken(a) || len(hashToken(a)) != 64 {
 		t.Error("hashToken should be a stable SHA-256 hex digest, not the token itself")
+	}
+}
+
+func TestSignInOnlyReturnsToAnAuthorizationRequest(t *testing.T) {
+	s := testSignIn("", "", googleClaims{})
+	for next, kept := range map[string]bool{
+		"/api/oauth/authorize?client_id=x&state=y": true,
+		"https://evil.example/":                    false,
+		"//evil.example/api/oauth/authorize?x":     false,
+		"/settings":                                false,
+		"/api/oauth/authorize?x\r\nSet-Cookie: a":  false,
+	} {
+		rec := httptest.NewRecorder()
+		s.handleLogin(rec, httptest.NewRequest(http.MethodGet, "/auth/google/login?next="+url.QueryEscape(next), nil))
+		_, _, _, got, ok := splitSignInCookie(cookieNamed(t, rec.Result(), oauthCookie).Value)
+		if !ok {
+			t.Fatalf("%q: unreadable sign-in cookie", next)
+		}
+		if (got == next) != kept || (!kept && got != "") {
+			t.Errorf("next %q: cookie keeps %q, want kept=%v", next, got, kept)
+		}
 	}
 }

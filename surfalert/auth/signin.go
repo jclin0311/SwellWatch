@@ -1,4 +1,7 @@
-// Sign-in with Google, using OpenID Connect's authorization code flow with PKCE.
+// Package auth signs people in: to the page with Google (this file), and to
+// the MCP server with OAuth tokens that surfalert issues itself (oauth.go).
+//
+// Sign-in with Google uses OpenID Connect's authorization code flow with PKCE.
 //
 //  1. GET /auth/google/login makes a random state, nonce and PKCE verifier,
 //     keeps them in a short-lived cookie, and sends the browser to Google.
@@ -13,7 +16,7 @@
 // The session cookie holds only a random token. The server stores its SHA-256
 // hash in the sessions collection, so a stolen database does not hand out live
 // sessions, and signing out ends the session on the server too.
-package main
+package auth
 
 import (
 	"context"
@@ -48,11 +51,11 @@ const (
 	googleKeysURL = "https://www.googleapis.com/oauth2/v3/certs"
 )
 
-var errSignedOut = errors.New("not signed in")
+var ErrSignedOut = errors.New("not signed in")
 
-// account is a person who signed in with Google. UserID is the id the rest of
-// SwellWatch uses (preferences, reports, the MCP_USER setting).
-type account struct {
+// Account is a person who signed in with Google. UserID is the id the rest of
+// SwellWatch uses (preferences, reports, the MCP tools).
+type Account struct {
 	GoogleSub   string    `json:"-" bson:"google_sub"`
 	UserID      string    `json:"user_id" bson:"user_id"`
 	Email       string    `json:"email" bson:"email"`
@@ -86,8 +89,8 @@ func (c googleClaims) displayName() string {
 	}
 }
 
-// signIn holds the Google sign-in settings and the account and session stores.
-type signIn struct {
+// SignIn holds the Google sign-in settings and the account and session stores.
+type SignIn struct {
 	oauth     *oauth2.Config // nil when Google sign-in is not configured
 	verify    func(ctx context.Context, rawIDToken string) (googleClaims, error)
 	accounts  *mongo.Collection
@@ -97,11 +100,11 @@ type signIn struct {
 	secure    bool            // send cookies over HTTPS only
 }
 
-// newSignIn configures Google sign-in. Without a client id and secret it is
+// NewSignIn configures Google sign-in. Without a client id and secret it is
 // off: the sign-in button then explains what to set.
-func newSignIn(clientID, clientSecret, publicURL, allowedEmails string, accounts, sessions *mongo.Collection) *signIn {
+func NewSignIn(clientID, clientSecret, publicURL, allowedEmails string, accounts, sessions *mongo.Collection) *SignIn {
 	publicURL = strings.TrimRight(publicURL, "/")
-	s := &signIn{
+	s := &SignIn{
 		accounts:  accounts,
 		sessions:  sessions,
 		allowed:   parseAllowed(allowedEmails),
@@ -151,11 +154,25 @@ func parseAllowed(list string) map[string]bool {
 	return allowed
 }
 
-func (s *signIn) mayEnter(email string) bool {
+// Enabled reports whether Google sign-in is configured.
+func (s *SignIn) Enabled() bool { return s.oauth != nil }
+
+// Routes adds the sign-in endpoints.
+func (s *SignIn) Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /auth/google/login", s.handleLogin)
+	mux.HandleFunc("GET /auth/google/callback", s.handleCallback)
+	mux.HandleFunc("POST /auth/logout", s.handleLogout)
+}
+
+func (s *SignIn) mayEnter(email string) bool {
 	return len(s.allowed) == 0 || s.allowed[strings.ToLower(email)]
 }
 
-func createAuthIndexes(ctx context.Context, accounts, sessions *mongo.Collection) error {
+// CreateIndexes makes the indexes for accounts, sessions and OAuth grants.
+func CreateIndexes(ctx context.Context, accounts, sessions, oauthGrants *mongo.Collection) error {
+	if err := createGrantIndexes(ctx, oauthGrants); err != nil {
+		return err
+	}
 	if _, err := accounts.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "google_sub", Value: 1}}, Options: options.Index().SetUnique(true)},
 		{Keys: bson.D{{Key: "user_id", Value: 1}}, Options: options.Index().SetUnique(true)},
@@ -173,13 +190,19 @@ func createAuthIndexes(ctx context.Context, accounts, sessions *mongo.Collection
 }
 
 // GET /auth/google/login sends the browser to Google's sign-in page.
-func (s *signIn) handleLogin(w http.ResponseWriter, r *http.Request) {
+func (s *SignIn) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if s.oauth == nil {
 		s.backToPage(w, r, "not_configured")
 		return
 	}
 	state, nonce, verifier := randomToken(), randomToken(), oauth2.GenerateVerifier()
-	http.SetCookie(w, s.cookie(oauthCookie, state+"."+nonce+"."+verifier, signInWindow))
+	value := state + "." + nonce + "." + verifier
+	// next is where to go after signing in, such as back to an app's
+	// authorization request (oauth.go). Anything else is ignored.
+	if next := r.URL.Query().Get("next"); safeNext(next) {
+		value += "." + base64.RawURLEncoding.EncodeToString([]byte(next))
+	}
+	http.SetCookie(w, s.cookie(oauthCookie, value, signInWindow))
 	target := s.oauth.AuthCodeURL(state,
 		oidc.Nonce(nonce),
 		oauth2.S256ChallengeOption(verifier),
@@ -188,7 +211,7 @@ func (s *signIn) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 // GET /auth/google/callback finishes the sign-in Google sent the browser back from.
-func (s *signIn) handleCallback(w http.ResponseWriter, r *http.Request) {
+func (s *SignIn) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if s.oauth == nil {
 		s.backToPage(w, r, "not_configured")
 		return
@@ -206,7 +229,7 @@ func (s *signIn) handleCallback(w http.ResponseWriter, r *http.Request) {
 		s.backToPage(w, r, "expired") // more than signInWindow on Google's pages, or cookies blocked
 		return
 	}
-	state, nonce, verifier, ok := splitSignInCookie(saved.Value)
+	state, nonce, verifier, next, ok := splitSignInCookie(saved.Value)
 	if !ok || q.Get("state") == "" || q.Get("state") != state {
 		log.Printf("sign-in: state does not match")
 		s.backToPage(w, r, "failed")
@@ -256,11 +279,14 @@ func (s *signIn) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, s.cookie(sessionCookie, sessionToken, sessionLength))
 	log.Printf("sign-in: %s signed in as user %s", acct.Email, acct.UserID)
-	http.Redirect(w, r, s.publicURL+"/", http.StatusFound)
+	if next == "" {
+		next = "/"
+	}
+	http.Redirect(w, r, s.publicURL+next, http.StatusFound)
 }
 
 // POST /auth/logout ends the session.
-func (s *signIn) handleLogout(w http.ResponseWriter, r *http.Request) {
+func (s *SignIn) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
@@ -274,9 +300,9 @@ func (s *signIn) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 // saveAccount finds or creates the account for a Google user and refreshes
 // their email, name and picture, which can change on Google's side.
-func (s *signIn) saveAccount(ctx context.Context, c googleClaims) (account, error) {
+func (s *SignIn) saveAccount(ctx context.Context, c googleClaims) (Account, error) {
 	now := time.Now()
-	var acct account
+	var acct Account
 	err := s.accounts.FindOneAndUpdate(ctx,
 		bson.M{"google_sub": c.Subject},
 		bson.M{
@@ -290,7 +316,7 @@ func (s *signIn) saveAccount(ctx context.Context, c googleClaims) (account, erro
 	return acct, err
 }
 
-func (s *signIn) startSession(ctx context.Context, googleSub string) (string, error) {
+func (s *SignIn) startSession(ctx context.Context, googleSub string) (string, error) {
 	token := randomToken()
 	_, err := s.sessions.InsertOne(ctx, bson.M{
 		"_id":        hashToken(token),
@@ -301,12 +327,12 @@ func (s *signIn) startSession(ctx context.Context, googleSub string) (string, er
 	return token, err
 }
 
-// currentAccount returns the signed-in account, or errSignedOut.
-func (s *signIn) currentAccount(r *http.Request) (account, error) {
-	var acct account
+// currentAccount returns the signed-in account, or ErrSignedOut.
+func (s *SignIn) currentAccount(r *http.Request) (Account, error) {
+	var acct Account
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
-		return acct, errSignedOut
+		return acct, ErrSignedOut
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -317,24 +343,42 @@ func (s *signIn) currentAccount(r *http.Request) (account, error) {
 	// expires_at filter covers that gap.
 	err = s.sessions.FindOne(ctx, bson.M{"_id": hashToken(c.Value), "expires_at": bson.M{"$gt": time.Now()}}).Decode(&sess)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return acct, errSignedOut
+		return acct, ErrSignedOut
 	}
 	if err != nil {
 		return acct, err
 	}
 	err = s.accounts.FindOne(ctx, bson.M{"google_sub": sess.GoogleSub}).Decode(&acct)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return acct, errSignedOut // the account was deleted
+		return acct, ErrSignedOut // the account was deleted
 	}
 	return acct, err
 }
 
-// signedIn wraps a handler that needs a signed-in user: 401 otherwise.
-func (s *signIn) signedIn(h func(http.ResponseWriter, *http.Request, account)) http.HandlerFunc {
+// accountBySub finds the account with this Google subject id, or ErrSignedOut
+// when there is none or its email may no longer sign in. Access and refresh
+// tokens (oauth.go) are checked with it on every use.
+func (s *SignIn) accountBySub(ctx context.Context, googleSub string) (Account, error) {
+	var acct Account
+	err := s.accounts.FindOne(ctx, bson.M{"google_sub": googleSub}).Decode(&acct)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return acct, ErrSignedOut
+	}
+	if err != nil {
+		return acct, err
+	}
+	if !s.mayEnter(acct.Email) {
+		return acct, ErrSignedOut
+	}
+	return acct, nil
+}
+
+// SignedIn wraps a handler that needs a signed-in user: 401 otherwise.
+func (s *SignIn) SignedIn(h func(http.ResponseWriter, *http.Request, Account)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		acct, err := s.currentAccount(r)
 		switch {
-		case errors.Is(err, errSignedOut):
+		case errors.Is(err, ErrSignedOut):
 			shared.WriteError(w, http.StatusUnauthorized, "sign in first")
 		case err != nil:
 			log.Printf("load session: %v", err)
@@ -346,14 +390,14 @@ func (s *signIn) signedIn(h func(http.ResponseWriter, *http.Request, account)) h
 }
 
 // backToPage returns the browser to the page, which explains what went wrong.
-func (s *signIn) backToPage(w http.ResponseWriter, r *http.Request, problem string) {
+func (s *SignIn) backToPage(w http.ResponseWriter, r *http.Request, problem string) {
 	http.Redirect(w, r, s.publicURL+"/?signin_error="+url.QueryEscape(problem), http.StatusFound)
 }
 
 // cookie makes a cookie for the whole site that scripts cannot read. SameSite
 // Lax sends it when Google redirects back (a top-level GET), but not with
 // requests that other sites make in the background.
-func (s *signIn) cookie(name, value string, maxAge time.Duration) *http.Cookie {
+func (s *SignIn) cookie(name, value string, maxAge time.Duration) *http.Cookie {
 	c := &http.Cookie{
 		Name:     name,
 		Value:    value,
@@ -369,12 +413,31 @@ func (s *signIn) cookie(name, value string, maxAge time.Duration) *http.Cookie {
 	return c
 }
 
-func splitSignInCookie(v string) (state, nonce, verifier string, ok bool) {
+// splitSignInCookie reads the sign-in cookie: state.nonce.verifier, plus
+// .next (base64url) when the sign-in should end somewhere other than the page.
+func splitSignInCookie(v string) (state, nonce, verifier, next string, ok bool) {
 	parts := strings.Split(v, ".")
-	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return "", "", "", false
+	if len(parts) != 3 && len(parts) != 4 {
+		return "", "", "", "", false
 	}
-	return parts[0], parts[1], parts[2], true
+	if parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", "", false
+	}
+	if len(parts) == 4 {
+		b, err := base64.RawURLEncoding.DecodeString(parts[3])
+		if err != nil || !safeNext(string(b)) {
+			return "", "", "", "", false
+		}
+		next = string(b)
+	}
+	return parts[0], parts[1], parts[2], next, true
+}
+
+// safeNext allows only a path on this site that resumes an app's
+// authorization request. Allowing any URL would let a link that starts at
+// SwellWatch's sign-in end on someone else's site (an open redirect).
+func safeNext(next string) bool {
+	return strings.HasPrefix(next, "/api/oauth/authorize?") && !strings.ContainsAny(next, "\\\r\n")
 }
 
 // randomToken returns 256 random bits, base64url-encoded.

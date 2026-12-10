@@ -7,6 +7,11 @@
 		reverse_proxy surfalert:8081
 	}
 
+	# OAuth discovery for MCP clients, which the specs fix at the site's root.
+	handle /.well-known/oauth-* {
+		reverse_proxy surfalert:8081
+	}
+
 	handle {
 		root * /srv
 		# Page routes such as /settings are handled by the app, so serve index.html for them.

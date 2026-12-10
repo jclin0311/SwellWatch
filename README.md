@@ -28,63 +28,27 @@ Claude (MCP)
 ## Architecture
 
 ```mermaid
-flowchart TB
-  user(["Browser"])
-  claude(["Claude Desktop / Claude Code"])
+flowchart LR
+  browser(["Browser"]) -->|HTTPS| cf["CloudFront"]
+  cf -->|page| s3[("S3<br/>React build")]
+  cf -->|"/api/*"| alb["internal ALB"]
 
-  subgraph edge["AWS edge"]
-    cf["CloudFront<br/>HTTPS on *.cloudfront.net"]
-    s3[("S3<br/>built React page")]
+  subgraph aws["ECS Fargate · VPC us-east-2"]
+    alb --> alert["surfalert<br/>API · schedule · alerts"]
+    alert -->|"forecast (HTTP)"| svc["surfservice<br/>fetch · reports"]
+    svc --- redis[("Redis")]
+    alert <-->|queues| mq[["RabbitMQ"]]
+    svc <-->|queues| mq
   end
 
-  subgraph vpc["VPC, us-east-2 · ECS Fargate (ARM)"]
-    alb["Internal ALB :80"]
-    alert["surfalert :8081<br/>API · Google sign-in · daily schedule · alerts"]
-    subgraph svctask["surfservice task"]
-      svc["surfservice :8082<br/>fetch · refresh every 3h · reports"]
-      redis[("Redis<br/>cache per spot")]
-    end
-    mq[["RabbitMQ :5672<br/>request · report · spot_update queues"]]
-  end
+  alert --> atlas[("MongoDB Atlas")]
+  alert --> tg["Telegram"]
+  svc --> wx["Open-Meteo · NOAA"]
 
-  subgraph ext["External services"]
-    atlas[("MongoDB Atlas<br/>accounts · sessions · users · reports")]
-    google["Google<br/>OpenID Connect"]
-    tg["Telegram Bot API"]
-    wx["Open-Meteo marine + forecast<br/>NOAA tides"]
-  end
-
-  subgraph deploy["Deploy"]
-    gha["GitHub Actions<br/>OIDC, no AWS keys"]
-    ecr[("ECR<br/>images per commit")]
-  end
-
-  user -->|HTTPS| cf
-  cf -->|"page routes → index.html"| s3
-  cf -->|"/api/* · VPC origin · not cached"| alb
-  alb --> alert
-  alert -->|"forecast over HTTP<br/>Cloud Map DNS"| svc
-  svc <--> redis
-  svc -->|fetch| wx
-  alert <-->|"publish / consume"| mq
-  svc <-->|"publish / consume"| mq
-  alert -->|TLS| atlas
-  alert -->|"sign-in, verify ID token"| google
-  alert -->|send reports| tg
-  claude -.->|"MCP · streamable HTTP · local only"| alert
-  gha -.->|push| ecr
-  gha -.->|"new task definition"| alert
-  gha -.->|"new task definition"| svc
-  gha -.->|"upload page"| s3
-
-  style edge fill:#e8f1fb,stroke:#5b8fd1
-  style vpc fill:#fdf4dc,stroke:#d8a72c
-  style svctask fill:#fff9ea,stroke:#d8a72c,stroke-dasharray:4 3
-  style ext fill:#e6f4e3,stroke:#5ea152
-  style deploy fill:#efe8f7,stroke:#8a6cc0
+  style aws fill:#fdf4dc,stroke:#d8a72c
 ```
 
-On AWS (above), CloudFront serves the page from S3 and forwards `/api/*` to `surfalert` through an internal ALB. Locally, `docker compose` runs the same services, with Caddy in place of CloudFront and S3, a `mongo` container in place of Atlas, and `.env` in place of Secrets Manager; MCP is on only there. The infrastructure is in [`infra/`](infra) (Terraform).
+CloudFront serves the page from S3 and forwards `/api/*` to `surfalert` through an internal ALB; `surfalert` and `surfservice` find each other and RabbitMQ through Cloud Map DNS (`*.swellwatch.local`). GitHub Actions deploys through OIDC (no AWS keys): images to ECR, new task definitions to ECS, the page to S3. Locally, `docker compose` runs the same services, with Caddy in place of CloudFront and S3, a `mongo` container in place of Atlas, and `.env` in place of Secrets Manager. The infrastructure is in [`infra/`](infra) (Terraform). Sign-in is drawn [below](#sign-in-with-google).
 
 | Service | Responsibility |
 | --- | --- |
@@ -211,15 +175,27 @@ Typographic characters in the report (dashes, bullets) are sent as plain ASCII, 
 | `GET /me/reports?limit=10` | Your reports, newest first (`limit` 1–50) |
 | `POST /jobs/{daily\|check}` | Run a job for every user now (`daily` sends to everyone regardless of their time); only when `ENABLE_JOB_API=true` |
 | `GET /healthz` | Liveness |
-| `/mcp` | MCP server for Claude (see below); only when `MCP_USER` is set |
+| `/mcp` | MCP server for Claude (see below); needs an OAuth access token. On when Google sign-in is configured |
+| `/oauth/register`, `/oauth/authorize`, `/oauth/token`, `/.well-known/oauth-*` | The OAuth server MCP clients sign in through (see [Claude (MCP)](#claude-mcp)) |
 
 ```bash
 curl 'localhost:8081/spots/manasquan/forecast?swell_min_ft=2&swell_max_ft=4&wind_max_kt=8&tide_min_ft=1&tide_max_ft=4.5'
 ```
 
-The `/me` routes need the session cookie, so they are called from the signed-in page. There is no route that takes a user id: nobody can read or change another user. The spot list and forecasts are public. `/jobs` and `/mcp` have no sign-in of their own, so keep them off anywhere public.
+The `/me` routes need the session cookie, so they are called from the signed-in page. There is no route that takes a user id: nobody can read or change another user. The spot list and forecasts are public. `/mcp` acts only on the account its access token belongs to. `/jobs` has no sign-in of its own, so keep it off anywhere public.
 
 ## Sign-in with Google
+
+```mermaid
+flowchart LR
+  web(["Web page"]) -->|"1 · Sign in"| alert
+  claude(["Claude"]) -->|"1 · connect (OAuth 2.1)"| alert
+  alert["surfalert<br/>one account per Google user"] <-->|"2 · who is this? (OpenID Connect)"| google["Google"]
+  alert -->|"3 · session cookie"| web
+  alert -->|"3 · access token"| claude
+```
+
+Google only answers *who you are*; surfalert decides *what you may do*, and both the page and Claude end up acting on the same account. For the page, surfalert is a client of Google; for Claude, it is the authorization server itself (see [Claude (MCP)](#claude-mcp)).
 
 surfalert signs people in with Google using OpenID Connect's authorization code flow with PKCE:
 
@@ -233,7 +209,7 @@ Every `/me` route looks up the session and acts on that account only. The page c
 To set it up:
 
 1. In the [Google Cloud console](https://console.cloud.google.com/), create a project.
-2. Open **Google Auth Platform** and fill in **Branding** (app name and support email). Under **Audience**, choose **External** and leave it in **Testing**, then add your Google account under **Test users**: in Testing only test users can sign in. The app asks only for `openid`, `email` and `profile`, which need no Google review.
+2. Open **Google Auth Platform** and fill in **Branding** (app name and support email). Under **Audience**, choose **External** and leave it in **Testing**. The app asks only for `openid`, `email` and `profile`, which need no Google review.
 3. Under **Clients**, create a client of type **Web application**. Add the authorized redirect URI `http://localhost:8080/api/auth/google/callback` (for another address, `PUBLIC_URL` + `/api/auth/google/callback`).
 4. Put the client id and secret in `.env`, then restart with `docker compose up -d surfalert`:
 
@@ -253,7 +229,36 @@ docker compose exec mongo mongosh swellwatch --eval \
 
 ## Claude (MCP)
 
-surfalert serves an MCP server over Streamable HTTP at `http://localhost:8081/mcp`, so Claude can check the forecast and change your settings in conversation. MCP has no sign-in of its own yet: every tool acts as the user id in `MCP_USER` (`jc` in `docker-compose.yml`; `GET /me` shows yours), so keep it on your own machine.
+surfalert serves an MCP server over Streamable HTTP at `PUBLIC_URL/api/mcp`, so Claude can check the forecast and change your settings in conversation. Each person connects Claude to their own account, and every tool acts on that account only.
+
+Claude signs in through OAuth 2.1, with surfalert as the authorization server ([`surfalert/auth/oauth.go`](surfalert/auth/oauth.go)), following the MCP authorization spec:
+
+```mermaid
+sequenceDiagram
+  participant C as Claude
+  participant B as Browser
+  participant S as surfalert
+  participant G as Google
+  C->>S: POST /mcp (no token)
+  S-->>C: 401 · WWW-Authenticate: resource_metadata
+  C->>S: GET /.well-known/oauth-protected-resource, oauth-authorization-server
+  C->>S: POST /oauth/register (redirect URI) → client_id
+  C->>B: open /oauth/authorize (PKCE challenge, state)
+  B->>S: GET /oauth/authorize
+  S->>G: sign in with Google, if not already
+  S-->>B: consent page: app name, where it goes next
+  B->>S: Allow
+  S-->>C: redirect with a one-time code
+  C->>S: POST /oauth/token (code + PKCE verifier) → access + refresh token
+  C->>S: POST /mcp, Authorization: Bearer … → tools act as this account
+```
+
+- **Discovery**: a call without a token gets a 401 whose `WWW-Authenticate` header points at the protected resource metadata (RFC 9728), which names surfalert as the authorization server; its metadata (RFC 8414) lists the endpoints.
+- **Registration**: clients register themselves (dynamic client registration, RFC 7591). Redirect URIs must be https, http on localhost, or an app's own scheme. Anyone can register, so registering grants nothing by itself.
+- **Consent**: the person signs in with Google if needed, then sees the app's name and the site it will be sent to, and must press Allow. Without this page, anyone could register an app and collect codes from people who are already signed in. The form carries a value derived from the session cookie (against cross-site forgery), and the page cannot be framed (against clickjacking).
+- **Codes**: one-time, 5 minutes, bound to the client, the redirect URI and a PKCE S256 challenge, so a stolen code is useless without the verifier that never left the client. A code used twice revokes the tokens from its first use.
+- **Tokens**: random, stored only as SHA-256 hashes, bound to this MCP server's URL (RFC 8707). Access tokens last 1 hour; refresh tokens last 30 days and are replaced on every use. If an old refresh token comes back, someone copied it, so every token from that approval is revoked and the person connects again. Tokens stop working when the account is deleted or drops out of `ALLOWED_EMAILS`.
+- **Tests**: [`oauth_test.go`](surfalert/auth/oauth_test.go) runs the whole flow with the MCP Go SDK's own OAuth client, and checks each defense separately: wrong verifier, replayed code and refresh token, unregistered redirect, forged consent, expired token.
 
 | Tool | What it does |
 | --- | --- |
@@ -263,18 +268,20 @@ surfalert serves an MCP server over Streamable HTTP at `http://localhost:8081/mc
 | `update_my_settings` | Change only the fields given; then a confirmation and the latest report go to your Telegram, as when saving on the website |
 | `get_recent_reports` | The reports you were sent, newest first |
 
-Connect it from Claude Code:
+Connect it from **Claude** (web or desktop): **Settings → Connectors → Add custom connector**, with the URL `https://<your CloudFront domain>/api/mcp`. Claude opens the sign-in and consent pages; Claude's servers make the calls, so this needs the deployed site, not localhost.
+
+Locally, with Google sign-in set up, connect through Caddy at `http://localhost:8080/api/mcp` (the URL tokens are issued for) from **Claude Code**, which runs the browser sign-in itself:
 
 ```bash
-claude mcp add --transport http swellwatch http://localhost:8081/mcp
+claude mcp add --transport http swellwatch http://localhost:8080/api/mcp
 ```
 
-Or from Claude Desktop, through the `mcp-remote` bridge (needs Node.js), in `~/Library/Application Support/Claude/claude_desktop_config.json`:
+Or from Claude Desktop through the `mcp-remote` bridge (needs Node.js), which also runs the sign-in, in `~/Library/Application Support/Claude/claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "swellwatch": { "command": "npx", "args": ["-y", "mcp-remote", "http://localhost:8081/mcp"] }
+    "swellwatch": { "command": "npx", "args": ["-y", "mcp-remote", "http://localhost:8080/api/mcp"] }
   }
 }
 ```
@@ -308,7 +315,6 @@ Each range takes an optional `min` and `max`, both inclusive; a missing bound me
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | empty (sign-in off) | surfalert; the Google OAuth client (see [Sign-in with Google](#sign-in-with-google)). Keep them in `.env` |
 | `PUBLIC_URL` | `http://localhost:8080` | surfalert; where people open the page. Google redirects to `PUBLIC_URL/api/auth/google/callback`, and an `https` address makes cookies `Secure` |
 | `ALLOWED_EMAILS` | empty (any Google account) | surfalert; comma-separated emails allowed to sign in |
-| `MCP_USER` | empty (MCP off) in the binary, `jc` in `docker-compose.yml` | surfalert; the user id every MCP tool acts as. MCP has no sign-in of its own, so local use only |
 | `REFRESH_INTERVAL` | `3h` | surfservice; how often each spot is re-fetched and compared with the cache. Runs at multiples of the interval in UTC (00:00, 03:00, ...) and once at startup |
 | `CACHE_TTL` | `6h` | surfservice; must be longer than `REFRESH_INTERVAL`. The refresher keeps the cache warm, so this only matters if it stops (keys `surf:conditions:v2:<spot_id>` and `surf:hash:v2:<spot_id>`) |
 | `PORT` | `8081` / `8082` | surfalert / surfservice |
@@ -345,3 +351,4 @@ Spots live in [`shared/spots.go`](shared/spots.go). Each needs coordinates, the 
 
 - Deployed on **AWS ECS Fargate** (Graviton) behind CloudFront, with the React frontend on S3 and the API on an internal ALB, with RabbitMQ on Fargate and MongoDB Atlas; defined all infrastructure in **Terraform** and shipped through **GitHub Actions with OIDC** (no long-lived AWS keys).
 - Added **Google sign-in** (OpenID Connect with PKCE, hashed server-side sessions), and exposed forecasts and settings as an **MCP server**, so Claude can check conditions and update a user's alerts in conversation.
+- Built an **OAuth 2.1 authorization server** for the MCP server (dynamic client registration, PKCE, resource-bound tokens, refresh-token rotation with replay detection), federated with Google sign-in, so each user connects Claude to their own account only.

@@ -77,9 +77,6 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
       # Comma-separated emails allowed to sign in; empty lets any Google account in.
       ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
-      # Turns on the MCP server at /mcp. MCP has no sign-in of its own, so every
-      # tool acts as this user id: local use only. Set MCP_USER= (empty) to turn it off.
-      MCP_USER: ${MCP_USER-jc}
     depends_on:
       rabbitmq:
         condition: service_healthy

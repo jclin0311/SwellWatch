@@ -119,6 +119,19 @@ resource "aws_cloudfront_distribution" "site" {
     }
   }
 
+  # OAuth discovery for MCP clients such as Claude (surfalert/auth/oauth.go). The
+  # specs fix these paths at the site's root, so they bypass /api.
+  ordered_cache_behavior {
+    path_pattern             = "/.well-known/oauth-*"
+    target_origin_id         = "api"
+    viewer_protocol_policy   = "https-only"
+    allowed_methods          = ["GET", "HEAD", "OPTIONS"]
+    cached_methods           = ["GET", "HEAD"]
+    cache_policy_id          = data.aws_cloudfront_cache_policy.disabled.id
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host.id
+    compress                 = true
+  }
+
   ordered_cache_behavior {
     path_pattern             = "/api/*"
     target_origin_id         = "api"

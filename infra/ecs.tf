@@ -176,7 +176,8 @@ resource "aws_ecs_task_definition" "surfalert" {
       { name = "GOOGLE_CLIENT_ID", value = var.google_client_id },
       { name = "ALLOWED_EMAILS", value = var.allowed_emails },
       { name = "REPORT_RETENTION", value = "720h" },
-      # MCP and the job API have no sign-in of their own: off in the cloud.
+      # The job API has no sign-in of its own: off in the cloud. MCP is on, with
+      # OAuth sign-in, because Google sign-in is configured.
       { name = "ENABLE_JOB_API", value = "false" },
     ]
     secrets = [

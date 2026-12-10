@@ -21,6 +21,7 @@ import (
 	_ "time/tzdata" // timezone data for slim containers
 
 	"swellwatch/shared"
+	"swellwatch/surfalert/auth"
 	"swellwatch/surfalert/notify"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -41,8 +42,7 @@ type app struct {
 	notifier       *notify.Dispatcher
 	surfserviceURL string
 	http           *http.Client
-	mcpUser        string // the user id every MCP tool acts as; "" turns /mcp off
-	signIn         *signIn
+	signIn         *auth.SignIn
 }
 
 // userDoc is a user as stored in MongoDB: preferences plus alert state.
@@ -93,10 +93,12 @@ func main() {
 	deliveries := db.Collection("deliveries")
 	accounts := db.Collection("accounts")
 	sessions := db.Collection("sessions")
+	oauthClients := db.Collection("oauth_clients")
+	oauthGrants := db.Collection("oauth_grants")
 	if err := createIndexes(ctx, users, reports, deliveries, retention); err != nil {
 		log.Fatal(err)
 	}
-	if err := createAuthIndexes(ctx, accounts, sessions); err != nil {
+	if err := auth.CreateIndexes(ctx, accounts, sessions, oauthGrants); err != nil {
 		log.Fatal(err)
 	}
 	log.Println("connected to MongoDB")
@@ -147,8 +149,7 @@ func main() {
 		notifier:       notifier,
 		surfserviceURL: surfserviceURL,
 		http:           &http.Client{Timeout: 35 * time.Second},
-		mcpUser:        os.Getenv("MCP_USER"),
-		signIn: newSignIn(os.Getenv("GOOGLE_CLIENT_ID"), os.Getenv("GOOGLE_CLIENT_SECRET"),
+		signIn: auth.NewSignIn(os.Getenv("GOOGLE_CLIENT_ID"), os.Getenv("GOOGLE_CLIENT_SECRET"),
 			publicURL, os.Getenv("ALLOWED_EMAILS"), accounts, sessions),
 	}
 
@@ -189,23 +190,25 @@ func main() {
 	mux.HandleFunc("GET /channels", a.handleChannels)
 	mux.HandleFunc("GET /spots/{spot_id}/forecast", a.handleForecast)
 	// Sign-in with Google (auth.go).
-	mux.HandleFunc("GET /auth/google/login", a.signIn.handleLogin)
-	mux.HandleFunc("GET /auth/google/callback", a.signIn.handleCallback)
-	mux.HandleFunc("POST /auth/logout", a.signIn.handleLogout)
+	a.signIn.Routes(mux)
 	// The signed-in user's own data. There is no way to name another user.
-	mux.HandleFunc("GET /me", a.signIn.signedIn(a.handleMe))
-	mux.HandleFunc("GET /me/preferences", a.signIn.signedIn(a.handleGetPreferences))
-	mux.HandleFunc("POST /me/preferences", a.signIn.signedIn(a.handlePreferences))
-	mux.HandleFunc("DELETE /me/preferences", a.signIn.signedIn(a.handleDeletePreferences))
-	mux.HandleFunc("GET /me/reports", a.signIn.signedIn(a.handleListReports))
+	mux.HandleFunc("GET /me", a.signIn.SignedIn(a.handleMe))
+	mux.HandleFunc("GET /me/preferences", a.signIn.SignedIn(a.handleGetPreferences))
+	mux.HandleFunc("POST /me/preferences", a.signIn.SignedIn(a.handlePreferences))
+	mux.HandleFunc("DELETE /me/preferences", a.signIn.SignedIn(a.handleDeletePreferences))
+	mux.HandleFunc("GET /me/reports", a.signIn.SignedIn(a.handleListReports))
 	if enableJobAPI {
 		mux.HandleFunc("POST /jobs/{kind}", a.handleTriggerJob)
 		log.Println("job API enabled: POST /jobs/{kind}")
 	}
-	if a.mcpUser != "" {
-		// MCP has no sign-in of its own: every tool acts as MCP_USER. Keep it off anywhere public.
-		mux.Handle("/mcp", a.mcpHandler())
-		log.Printf("MCP server enabled at /mcp, acting as user %q", a.mcpUser)
+	if a.signIn.Enabled() {
+		// Claude and other MCP clients sign in through OAuth (auth/oauth.go), and
+		// each tool acts on the account that signed in.
+		o := auth.NewOAuthServer(publicURL, oauthClients, oauthGrants, a.signIn)
+		o.Routes(mux, a.mcpHandler())
+		log.Printf("MCP server enabled at %s, with OAuth sign-in", o.Resource())
+	} else {
+		log.Println("MCP server is off: it needs Google sign-in (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)")
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	server := &http.Server{Addr: ":" + port, Handler: withAPIPrefix(mux), ReadHeaderTimeout: 5 * time.Second}
@@ -335,13 +338,13 @@ func (a *app) forecastURL(spotID string, q url.Values) string {
 }
 
 // GET /me returns the signed-in account: user id, email, name and picture.
-func (a *app) handleMe(w http.ResponseWriter, _ *http.Request, acct account) {
+func (a *app) handleMe(w http.ResponseWriter, _ *http.Request, acct auth.Account) {
 	shared.WriteJSON(w, http.StatusOK, acct)
 }
 
 // POST /me/preferences creates or updates the signed-in user's preferences, then
 // requests a confirmation and the latest report right away.
-func (a *app) handlePreferences(w http.ResponseWriter, r *http.Request, acct account) {
+func (a *app) handlePreferences(w http.ResponseWriter, r *http.Request, acct auth.Account) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var prefs shared.UserPreferences
 	if err := json.NewDecoder(r.Body).Decode(&prefs); err != nil {
@@ -437,7 +440,7 @@ func (a *app) recentReports(ctx context.Context, userID string, limit int) ([]st
 
 // GET /me/preferences returns the user's saved preferences and alert state,
 // or 404 before they first save.
-func (a *app) handleGetPreferences(w http.ResponseWriter, r *http.Request, acct account) {
+func (a *app) handleGetPreferences(w http.ResponseWriter, r *http.Request, acct auth.Account) {
 	u, err := a.loadUser(r.Context(), acct.UserID)
 	switch {
 	case errors.Is(err, mongo.ErrNoDocuments):
@@ -451,7 +454,7 @@ func (a *app) handleGetPreferences(w http.ResponseWriter, r *http.Request, acct 
 
 // DELETE /me/preferences unsubscribes the user and deletes their reports. The
 // account stays, so they can sign in and set up again.
-func (a *app) handleDeletePreferences(w http.ResponseWriter, r *http.Request, acct account) {
+func (a *app) handleDeletePreferences(w http.ResponseWriter, r *http.Request, acct auth.Account) {
 	userID := acct.UserID
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -472,7 +475,7 @@ func (a *app) handleDeletePreferences(w http.ResponseWriter, r *http.Request, ac
 }
 
 // GET /me/reports?limit=N returns the user's newest reports first.
-func (a *app) handleListReports(w http.ResponseWriter, r *http.Request, acct account) {
+func (a *app) handleListReports(w http.ResponseWriter, r *http.Request, acct auth.Account) {
 	limit := defaultReportLimit
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
