@@ -1,11 +1,16 @@
 # Test, then deploy SwellWatch to AWS on every push to main.
 #
+#   changes which parts this push touched, so only those are deployed
 #   test   Go vet and tests, and the page's type check and build
 #   images build the two services for ARM (on an ARM runner) and push them to ECR,
 #          tagged with the commit
 #   deploy point each ECS service at its new image and wait until it is healthy;
 #          a failing deploy rolls back by itself (deployment circuit breaker)
 #   web    upload the built page to S3 and clear CloudFront's cache
+#
+# A push that changes only web/ skips images and deploy; one that changes only
+# Go code skips web; one that changes neither (README, infra/) only tests.
+# Running the workflow by hand from the Actions tab deploys everything.
 #
 # AWS access is OpenID Connect: GitHub proves which repository and branch is
 # running, and AWS lets exactly that assume the deploy role (infra/github.tf).
@@ -27,6 +32,32 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
+      web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      # Compares this push with the commit main was at before it.
+      # A change to this workflow counts for both, so a new pipeline gets exercised.
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            backend:
+              - 'surfalert/**'
+              - 'surfservice/**'
+              - 'shared/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Dockerfile'
+              - '.dockerignore'
+              - '.github/workflows/deploy.yml'
+            web:
+              - 'web/**'
+              - '.github/workflows/deploy.yml'
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -47,7 +78,8 @@ jobs:
         working-directory: web
 
   images:
-    needs: test
+    needs: [test, changes]
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-24.04-arm # the tasks run on ARM (Graviton): build natively, no emulation
     permissions:
       contents: read
@@ -109,7 +141,11 @@ jobs:
           wait-for-minutes: 15
 
   web:
-    needs: deploy # the new page goes out once the new API is up
+    # After deploy when the API changed too, so the new page meets the new API.
+    # deploy is skipped when only web/ changed; by default that would skip this
+    # job as well, so the condition says: run unless something before it failed.
+    needs: [test, changes, deploy]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.web == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

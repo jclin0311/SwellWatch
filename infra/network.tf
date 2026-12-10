@@ -80,12 +80,23 @@ resource "aws_security_group" "alb" {
   vpc_id      = aws_vpc.main.id
 }
 
+# CloudFront's VPC origin reaches the ALB through ENIs it puts in our private
+# subnets, but the packets keep CloudFront's public source IPs, so a rule for
+# the VPC CIDR never matches. AWS creates this security group with the VPC
+# origin and puts it on those ENIs: allowing it lets in CloudFront and nothing else.
+data "aws_security_group" "cloudfront_vpc_origin" {
+  vpc_id = aws_vpc.main.id
+  name   = "CloudFront-VPCOrigins-Service-SG"
+
+  depends_on = [aws_cloudfront_vpc_origin.api]
+}
+
 resource "aws_vpc_security_group_ingress_rule" "alb_http" {
-  security_group_id = aws_security_group.alb.id
-  cidr_ipv4         = aws_vpc.main.cidr_block
-  ip_protocol       = "tcp"
-  from_port         = 80
-  to_port           = 80
+  security_group_id            = aws_security_group.alb.id
+  referenced_security_group_id = data.aws_security_group.cloudfront_vpc_origin.id
+  ip_protocol                  = "tcp"
+  from_port                    = 80
+  to_port                      = 80
 }
 
 resource "aws_vpc_security_group_egress_rule" "alb_to_surfalert" {

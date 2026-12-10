@@ -2,6 +2,9 @@
 # workflow run, and AWS hands it short-lived credentials for this one role.
 # No AWS key is stored in GitHub. Only the main branch of var.github_repo may
 # take the role, and the role can only deploy SwellWatch.
+#
+# GitHub's token names the repository with ids as well as names (the "sub"
+# claim is repo:owner@id/name@id:ref:...), so the condition must use that form.
 
 resource "aws_iam_openid_connect_provider" "github" {
   url            = "https://token.actions.githubusercontent.com"

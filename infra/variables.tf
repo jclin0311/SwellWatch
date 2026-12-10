@@ -5,9 +5,15 @@ variable "region" {
 }
 
 variable "github_repo" {
-  description = "owner/name of the GitHub repository whose main branch may deploy."
+  description = <<-EOT
+    The GitHub repository whose main branch may deploy, as GitHub names it in
+    its OIDC tokens: owner@owner_id/name@repo_id. The ids pin the exact account
+    and repository, so a new repository that reuses the name after a rename or
+    deletion cannot deploy. Find them in CloudTrail's AssumeRoleWithWebIdentity
+    events, or with: gh api repos/OWNER/NAME --jq '"\(.owner.id) \(.id)"'
+  EOT
   type        = string
-  default     = "jclin0311/SwellWatch"
+  default     = "jclin0311@199393166/SwellWatch@1487949217"
 }
 
 variable "google_client_id" {

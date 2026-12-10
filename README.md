@@ -27,27 +27,71 @@ Claude (MCP)
 
 ## Architecture
 
+```mermaid
+flowchart TB
+  user(["Browser"])
+  claude(["Claude Desktop / Claude Code"])
+
+  subgraph edge["AWS edge"]
+    cf["CloudFront<br/>HTTPS on *.cloudfront.net"]
+    s3[("S3<br/>built React page")]
+  end
+
+  subgraph vpc["VPC, us-east-2 · ECS Fargate (ARM)"]
+    alb["Internal ALB :80"]
+    alert["surfalert :8081<br/>API · Google sign-in · daily schedule · alerts"]
+    subgraph svctask["surfservice task"]
+      svc["surfservice :8082<br/>fetch · refresh every 3h · reports"]
+      redis[("Redis<br/>cache per spot")]
+    end
+    mq[["RabbitMQ :5672<br/>request · report · spot_update queues"]]
+  end
+
+  subgraph ext["External services"]
+    atlas[("MongoDB Atlas<br/>accounts · sessions · users · reports")]
+    google["Google<br/>OpenID Connect"]
+    tg["Telegram Bot API"]
+    wx["Open-Meteo marine + forecast<br/>NOAA tides"]
+  end
+
+  subgraph deploy["Deploy"]
+    gha["GitHub Actions<br/>OIDC, no AWS keys"]
+    ecr[("ECR<br/>images per commit")]
+  end
+
+  user -->|HTTPS| cf
+  cf -->|"page routes → index.html"| s3
+  cf -->|"/api/* · VPC origin · not cached"| alb
+  alb --> alert
+  alert -->|"forecast over HTTP<br/>Cloud Map DNS"| svc
+  svc <--> redis
+  svc -->|fetch| wx
+  alert <-->|"publish / consume"| mq
+  svc <-->|"publish / consume"| mq
+  alert -->|TLS| atlas
+  alert -->|"sign-in, verify ID token"| google
+  alert -->|send reports| tg
+  claude -.->|"MCP · streamable HTTP · local only"| alert
+  gha -.->|push| ecr
+  gha -.->|"new task definition"| alert
+  gha -.->|"new task definition"| svc
+  gha -.->|"upload page"| s3
+
+  style edge fill:#e8f1fb,stroke:#5b8fd1
+  style vpc fill:#fdf4dc,stroke:#d8a72c
+  style svctask fill:#fff9ea,stroke:#d8a72c,stroke-dasharray:4 3
+  style ext fill:#e6f4e3,stroke:#5ea152
+  style deploy fill:#efe8f7,stroke:#8a6cc0
 ```
-  web (:8080) --/api--> HTTP API (:8081)          Open-Meteo Marine + Forecast
-                   |                              NOAA CO-OPS tides
-                   v                                       ^
- daily loop --> surfalert ---- surf_request_queue --> surfservice <--> Redis
- (per user)    (MongoDB)                              (refresh every 3h)
-                ^  ^  ^                                    |
-                |  |  +----- surf_spot_update_queue <------+  (a spot's data changed)
-                |  +-------- surf_report_queue <-----------+
-                |                                          |
-                +---- GET /forecast (internal HTTP :8082) -+
-                |
-                v
-     SMS (Twilio), Telegram (or log)
-```
+
+On AWS (above), CloudFront serves the page from S3 and forwards `/api/*` to `surfalert` through an internal ALB. Locally, `docker compose` runs the same services, with Caddy in place of CloudFront and S3, a `mongo` container in place of Atlas, and `.env` in place of Secrets Manager; MCP is on only there. The infrastructure is in [`infra/`](infra) (Terraform).
 
 | Service | Responsibility |
 | --- | --- |
-| `web` | Caddy serving the React page (`web/`), forwarding `/api/*` to `surfalert` so the page and the API share one origin |
+| `web` | The React page (`web/`). On AWS it sits in S3 behind CloudFront; locally Caddy serves it. Either way `/api/*` goes to `surfalert`, so the page and the API share one origin and the sign-in cookie needs no CORS |
 | `surfalert` | Public HTTP API, user preferences and report history in MongoDB, the per-user daily schedule, re-checking a spot's users when its data changes, alert decisions, notification delivery |
 | `surfservice` | Fetches and merges forecast data, refreshes every spot every 3 hours and announces the spots whose data changed, caches it in Redis per spot, checks the weekend against each user's ranges, writes the report; serves the hourly forecast to `surfalert` over an internal HTTP port that is not published |
+| `rabbitmq` | The broker between the two services: requests for reports, finished reports, and spots whose forecast changed. On AWS a small Fargate service at `rabbitmq.swellwatch.local` |
 
 Reports go through RabbitMQ because they are background work that must not be lost. The hourly forecast is a synchronous lookup, so `surfalert` calls `surfservice` over HTTP and proxies the answer; clients only ever talk to `surfalert`.
 
